@@ -303,10 +303,18 @@ pub(crate) async fn set_pattern(
     pattern: &Pattern,
 ) -> laravel::Result<()> {
     let starts_on = pattern.check()?;
-    PatternRow::in_organization()?
+    // By key, the rows there are: on MySQL a range delete also locks the gap after them, which
+    // other rotas' patterns insert into, and rotas made at once deadlock...
+    let replaced = PatternRow::in_organization()?
         .filter(PatternRow::rota_id.eq(rota) & PatternRow::starts_on.ge(starts_on))
-        .delete()
+        .pluck(PatternRow::id)
         .await?;
+    if !replaced.is_empty() {
+        PatternRow::in_organization()?
+            .filter(PatternRow::id.is_in(replaced))
+            .delete()
+            .await?;
+    }
     create!(PatternRow {
         rota_id: rota,
         proposal_id: proposal,
