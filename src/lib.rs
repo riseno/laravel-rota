@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod console;
 mod error;
 pub mod events;
 mod integrations;
@@ -8,6 +9,7 @@ mod schedule;
 mod service_provider;
 
 pub use error::Error;
+pub use models::Proposals;
 pub use models::{
     Action, Change, HasRotas, HistoryEntry, Member, PendingChange, PendingRota, Proposal,
     ProposalStatus, Rota,

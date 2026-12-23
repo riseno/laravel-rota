@@ -10,5 +10,7 @@ pub use history::History;
 pub use history::{Action, HistoryEntry};
 pub use member::Rotas;
 pub use member::{HasRotas, Member};
+pub use proposal::Proposals;
+pub(crate) use proposal::expire;
 pub use proposal::{Change, Proposal, ProposalStatus};
 pub use rota::{PendingRota, Rota};

@@ -93,7 +93,8 @@ in_organization!(
     RotaRow,
     crate::models::member::RotaMember,
     PatternRow,
-    SwapRow
+    SwapRow,
+    crate::Proposal
 );
 
 in_organization!(crate::HistoryEntry);

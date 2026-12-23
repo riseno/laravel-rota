@@ -7,7 +7,8 @@ use crate::Error;
 
 laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
-/// Registers rotas: the `rota_*` migrations, and a JSON body for the package's [`Error`]s.
+/// Registers rotas: the `rota_*` migrations, a JSON body for the package's [`Error`]s, and
+/// `rota:expire`, scheduled every minute.
 ///
 /// ```no_run
 /// use laravel::Application;
@@ -36,6 +37,7 @@ impl RotaServiceProvider {
 impl ServiceProvider for RotaServiceProvider {
     fn register(&self, app: &mut Registrar) {
         app.migrations().add(migrations());
+        crate::console::register(app);
         // The short message and the code for a client, the hint for the developer alone...
         app.errors().render(|error: &Error, request, status| {
             if !request.expects_json() {
