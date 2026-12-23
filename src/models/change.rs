@@ -9,9 +9,8 @@ use laravel::time::civil::Date;
 
 use crate::events::{ProposalMade, RotaChanged};
 use crate::models::history::{self, Action};
-use crate::models::member::RotaMember;
 use crate::models::proposal::Proposals;
-use crate::models::rota::{ATTEMPTS, add_members, bump, lock, set_pattern};
+use crate::models::rota::{ATTEMPTS, add_members, bump, is_member, lock, set_pattern};
 use crate::models::rows::SwapRow;
 use crate::schedule::Schedule;
 use crate::{Change, Error, HasRotas, Member, Pattern, Proposal, ProposalStatus, Rota, Swap};
@@ -323,15 +322,7 @@ async fn overlaps(rota: Uuid, change: &Change) -> laravel::Result<()> {
 
 /// Refuses `member` unless they're in `rota`.
 pub(crate) async fn membership(rota: Uuid, member: &Member) -> laravel::Result<()> {
-    let known = RotaMember::in_organization()?
-        .filter(
-            RotaMember::rota_id.eq(rota)
-                & RotaMember::member_type.eq(member.member_type.as_str())
-                & RotaMember::member_id.eq(member.member_id.as_str()),
-        )
-        .exists()
-        .await?;
-    if !known {
+    if !is_member(rota, member).await? {
         return Err(Error::NotAMember {
             rota,
             member: label(member),

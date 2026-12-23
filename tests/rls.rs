@@ -7,24 +7,26 @@
 
 mod common;
 
-use common::{User, base, cluster_with, household, instant, organization, postgres};
+use common::{Cluster, User, base, cluster_with, household, instant, organization, postgres, rows};
 use laravel::db;
 use laravel::storage;
+use laravel::testing::prelude::*;
 use laravel::time::civil::date;
-use laravel_organization::{OrganizationServiceProvider, rls, without_organization_scope};
+use laravel_organization::{OrganizationServiceProvider, rls};
+use laravel_rota::Action;
 use laravel_rota::prelude::*;
 
 laravel::db::migrations!(fn rls_migrations = "tests/rls-migrations");
 
-/// The rows of each of the package's tables that the database shows, with the guard off, so
-/// row-level security alone decides.
-async fn rows() -> laravel::Result<Vec<u64>> {
-    without_organization_scope(async {
-        let mut rows = Vec::new();
-        for table in laravel_rota::TABLES {
-            rows.push(db::table(table).count().await?);
-        }
-        Ok(rows)
+/// One server, with row-level security on the package's tables.
+async fn secured() -> Cluster {
+    cluster_with(1, |url, _| {
+        base(url)
+            .with_migrations(rls_migrations())
+            .with_providers(|providers| {
+                providers.add(OrganizationServiceProvider::<User>::new().row_level_security());
+                providers.add(RotaServiceProvider::new());
+            })
     })
     .await
 }
@@ -34,15 +36,7 @@ async fn row_level_security_keeps_each_organizations_rotas_apart() {
     if !postgres() {
         return;
     }
-    let cluster = cluster_with(1, |url, _| {
-        base(url)
-            .with_migrations(rls_migrations())
-            .with_providers(|providers| {
-                providers.add(OrganizationServiceProvider::<User>::new().row_level_security());
-                providers.add(RotaServiceProvider::new());
-            })
-    })
-    .await;
+    let cluster = secured().await;
     let acme = cluster.organization.clone();
     let globex = cluster
         .app()
@@ -120,4 +114,68 @@ async fn row_level_security_keeps_each_organizations_rotas_apart() {
         })
         .await
         .unwrap();
+}
+
+/// `rota:expire` reads every organization's due proposals past the policies, and expires each in
+/// its own organization, where they let it write.
+#[tokio::test]
+async fn rota_expire_reaches_every_organizations_proposals_through_row_level_security() {
+    if !postgres() {
+        return;
+    }
+    let cluster = secured().await;
+    let globex = cluster
+        .app()
+        .scope(async || organization("Globex").await)
+        .await;
+    let mut due = Vec::new();
+    for organization in [cluster.organization.clone(), globex] {
+        let proposal = cluster
+            .app()
+            .scope(async || {
+                let (a, b) = (household("A").await, household("B").await);
+                organization
+                    .execute(async || {
+                        let rota = Rota::create()
+                            .pattern(Pattern::week_on_week_off(&a, &b).starting(date(2027, 1, 4)))
+                            .await?;
+                        rota.propose(&a)
+                            .swap(date(2027, 1, 9), date(2027, 1, 9), &b)
+                            .await
+                    })
+                    .await
+            })
+            .await
+            .unwrap();
+        due.push((organization, proposal));
+    }
+
+    cluster.travel_to("2027-01-10T00:00:00Z");
+    cluster
+        .app()
+        .command("rota:expire")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Proposals expired: 2.");
+
+    for (organization, proposal) in due {
+        cluster
+            .app()
+            .scope(async || {
+                organization
+                    .execute(async || {
+                        let rota = Rota::find_in_organization(proposal.rota_id)
+                            .await?
+                            .expect("its rota");
+                        let expired = rota.proposals().find_or_fail(proposal.id).await?;
+                        assert_eq!(expired.status, ProposalStatus::Expired);
+                        let last = rota.history().latest().limit(1).get().await?;
+                        assert_eq!(last[0].action, Action::Expired);
+                        Ok(())
+                    })
+                    .await
+            })
+            .await
+            .unwrap();
+    }
 }

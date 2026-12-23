@@ -7,9 +7,9 @@ use common::{Cluster, cluster, error, household, instant};
 use laravel::event;
 use laravel::testing::prelude::*;
 use laravel::time::civil::{Weekday, date, time};
+use laravel_rota::Action;
 use laravel_rota::events::ProposalAnswered;
 use laravel_rota::prelude::*;
-use laravel_rota::{Action, HistoryEntry};
 
 /// Park Road and Jordan's custody rota in London, every other weekend from Monday 4 January
 /// 2027: Jordan's from Friday 17:00 to Monday 08:30.
@@ -27,15 +27,8 @@ async fn custody(park_road: &impl HasRotas, jordans: &impl HasRotas) -> laravel:
 
 /// The rota's latest line of history: what happened, who did it, and the version after.
 async fn last_entry(rota: &Rota) -> laravel::Result<(Action, Option<Member>, i64)> {
-    let entry = HistoryEntry::query()
-        .filter(
-            HistoryEntry::organization_id.eq(rota.organization_id)
-                & HistoryEntry::rota_id.eq(rota.id),
-        )
-        .order_by(HistoryEntry::id.desc())
-        .first()
-        .await?
-        .expect("a line");
+    let latest = rota.history().latest().limit(1).get().await?;
+    let entry = latest.first().expect("a line");
     Ok((entry.action, entry.by(), entry.version))
 }
 

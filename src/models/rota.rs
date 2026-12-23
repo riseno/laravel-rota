@@ -433,7 +433,7 @@ pub(crate) async fn bump(rota: &Rota) -> laravel::Result<i64> {
 }
 
 /// Whether `member` is one of `rota`'s.
-async fn is_member(rota: Uuid, member: &Member) -> laravel::Result<bool> {
+pub(crate) async fn is_member(rota: Uuid, member: &Member) -> laravel::Result<bool> {
     RotaMember::in_organization()?
         .filter(
             RotaMember::rota_id.eq(rota)

@@ -9,7 +9,7 @@ use laravel::model::model;
 use laravel::time::civil::{Weekday, date, time};
 use laravel_rota::events::{ProposalAnswered, ProposalMade, RotaChanged};
 use laravel_rota::prelude::*;
-use laravel_rota::{Action, Change, HistoryEntry, Swap};
+use laravel_rota::{Action, Change, Swap};
 
 /// Every other weekend in London from Monday 4 January 2027: Jordan's from Friday 17:00 to
 /// Monday 08:30, Park Road the rest.
@@ -31,15 +31,10 @@ async fn custody(park_road: &impl HasRotas, jordans: &impl HasRotas) -> laravel:
 
 /// The rota's history: what happened, who did it, and the version after.
 async fn history(rota: &Rota) -> laravel::Result<Vec<(Action, Option<Member>, i64)>> {
-    let entries = HistoryEntry::query()
-        .filter(
-            HistoryEntry::organization_id.eq(rota.organization_id)
-                & HistoryEntry::rota_id.eq(rota.id),
-        )
-        .order_by(HistoryEntry::id)
+    Ok(rota
+        .history()
         .get()
-        .await?;
-    Ok(entries
+        .await?
         .iter()
         .map(|entry| (entry.action, entry.by(), entry.version))
         .collect())

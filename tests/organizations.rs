@@ -8,12 +8,11 @@ mod common;
 
 use std::sync::Mutex;
 
-use common::{application, cluster, cluster_with, error, household, instant, organization};
-use laravel::db;
+use common::{application, cluster, cluster_with, error, household, instant, organization, rows};
 use laravel::event::{Event, listener};
 use laravel::storage;
 use laravel::time::civil::date;
-use laravel_organization::{Organization, without_organization_scope};
+use laravel_organization::Organization;
 use laravel_rota::events::{InRotaOrganization, RotaChanged};
 use laravel_rota::prelude::*;
 
@@ -22,27 +21,25 @@ fn fortnightly(a: &impl HasRotas, b: &impl HasRotas) -> Pattern {
     Pattern::week_on_week_off(a, b).starting(date(2027, 1, 4))
 }
 
-/// The rows of each of the package's tables, every organization's.
-async fn rows() -> laravel::Result<Vec<u64>> {
-    without_organization_scope(async {
-        let mut rows = Vec::new();
-        for table in laravel_rota::TABLES {
-            rows.push(db::table(table).count().await?);
-        }
-        Ok(rows)
-    })
-    .await
+/// Acme's rota of `a` and `b`, with `a`'s open proposal to give `b` the weekend of the 9th.
+async fn proposed(a: &impl HasRotas, b: &impl HasRotas) -> laravel::Result<(Rota, Proposal)> {
+    let rota = Rota::create().pattern(fortnightly(a, b)).await?;
+    let proposal = rota
+        .propose(a)
+        .swap(date(2027, 1, 9), date(2027, 1, 10), b)
+        .await?;
+    Ok((rota, proposal))
 }
 
 /// With another organization's rota in hand, every call finds nothing and changes nothing.
 #[tokio::test]
 async fn another_organizations_rota_is_out_of_reach() {
     let cluster = cluster(1).await;
-    let (rota, a, b) = cluster
+    let (rota, proposal, a, b) = cluster
         .on(0, async || {
             let (a, b) = (household("Park Road").await, household("Jordan's").await);
-            let rota = Rota::create().pattern(fortnightly(&a, &b)).await?;
-            Ok((rota, a, b))
+            let (rota, proposal) = proposed(&a, &b).await?;
+            Ok((rota, proposal, a, b))
         })
         .await
         .unwrap();
@@ -58,13 +55,26 @@ async fn another_organizations_rota_is_out_of_reach() {
                 .execute(async || {
                     let missing = Error::RotaNotFound { rota: rota.id };
                     assert!(Rota::find_in_organization(rota.id).await?.is_none());
+                    assert!(a.rotas().get().await?.is_empty());
+                    assert_eq!(error(a.rotas().find_or_fail(rota.id).await), missing);
+                    assert!(!rota.has_member(&a).await?);
                     assert!(rota.members().await?.is_empty());
+                    assert!(rota.patterns().await?.is_empty());
+                    assert!(rota.swaps().await?.is_empty());
+                    assert!(rota.history().get().await?.is_empty());
                     assert_eq!(rota.on(date(2027, 1, 4)).await?, None);
                     assert_eq!(rota.at(instant(common::NOW)).await?, None);
                     assert!(
                         rota.between(instant(common::NOW), instant("2027-01-18T00:00:00Z"))
                             .await?
                             .is_empty()
+                    );
+                    assert!(rota.proposals().get().await?.is_empty());
+                    assert_eq!(
+                        error(rota.proposals().find_or_fail(proposal.id).await),
+                        Error::ProposalNotFound {
+                            proposal: proposal.id
+                        }
                     );
                     assert_eq!(
                         error(
@@ -78,6 +88,23 @@ async fn another_organizations_rota_is_out_of_reach() {
                         error(rota.change(&b).pattern(fortnightly(&b, &a)).await),
                         missing
                     );
+                    assert_eq!(
+                        error(
+                            rota.propose(&b)
+                                .swap(date(2027, 1, 16), date(2027, 1, 16), &b)
+                                .await
+                        ),
+                        missing
+                    );
+                    assert_eq!(error(proposal.accept(&b).await), missing);
+                    assert_eq!(error(proposal.decline(&b).await), missing);
+                    assert_eq!(error(proposal.withdraw(&a).await), missing);
+                    assert_eq!(error(rota.clone().rename(&a, "Ours").await), missing);
+                    assert_eq!(
+                        error(rota.clone().update_meta(&a, serde_json::json!({})).await),
+                        missing
+                    );
+                    assert_eq!(error(rota.clone().delete().await), missing);
                     Ok(())
                 })
                 .await
@@ -90,12 +117,13 @@ async fn another_organizations_rota_is_out_of_reach() {
             let kept = Rota::find_in_organization(rota.id)
                 .await?
                 .expect("Acme's rota");
-            assert_eq!(kept.version, 1);
+            assert_eq!(kept.version, 2);
             assert!(
                 kept.on(date(2027, 1, 5))
                     .await?
                     .is_some_and(|member| member.is(&a))
             );
+            assert!(kept.proposals().find_or_fail(proposal.id).await?.is_open());
             Ok(())
         })
         .await
@@ -105,11 +133,11 @@ async fn another_organizations_rota_is_out_of_reach() {
 #[tokio::test]
 async fn outside_an_organization_every_call_fails_closed() {
     let cluster = cluster(1).await;
-    let (rota, a, b) = cluster
+    let (rota, proposal, a, b) = cluster
         .on(0, async || {
             let (a, b) = (household("Park Road").await, household("Jordan's").await);
-            let rota = Rota::create().pattern(fortnightly(&a, &b)).await?;
-            Ok((rota, a, b))
+            let (rota, proposal) = proposed(&a, &b).await?;
+            Ok((rota, proposal, a, b))
         })
         .await
         .unwrap();
@@ -120,17 +148,35 @@ async fn outside_an_organization_every_call_fails_closed() {
             let refusals = [
                 Rota::create().members([&a, &b]).await.map(drop),
                 Rota::find_in_organization(rota.id).await.map(drop),
+                a.rotas().get().await.map(drop),
+                a.rotas().find_or_fail(rota.id).await.map(drop),
+                rota.has_member(&a).await.map(drop),
                 rota.members().await.map(drop),
+                rota.patterns().await.map(drop),
+                rota.swaps().await.map(drop),
+                rota.history().get().await.map(drop),
                 rota.on(date(2027, 1, 4)).await.map(drop),
                 rota.at(instant(common::NOW)).await.map(drop),
                 rota.between(instant(common::NOW), instant("2027-01-18T00:00:00Z"))
                     .await
                     .map(drop),
+                rota.proposals().get().await.map(drop),
+                rota.proposals().find_or_fail(proposal.id).await.map(drop),
                 rota.change(&a)
                     .swap(date(2027, 1, 5), date(2027, 1, 6), &b)
                     .await
                     .map(drop),
                 rota.change(&a).pattern(fortnightly(&b, &a)).await.map(drop),
+                rota.propose(&b)
+                    .swap(date(2027, 1, 16), date(2027, 1, 16), &b)
+                    .await
+                    .map(drop),
+                proposal.accept(&b).await.map(drop),
+                proposal.decline(&b).await.map(drop),
+                proposal.withdraw(&a).await.map(drop),
+                rota.clone().rename(&a, "Ours").await,
+                rota.clone().update_meta(&a, serde_json::json!({})).await,
+                rota.clone().delete().await,
             ];
             for (i, refused) in refusals.into_iter().enumerate() {
                 let refused = refused.expect_err("fails closed");
@@ -144,7 +190,7 @@ async fn outside_an_organization_every_call_fails_closed() {
 
     cluster
         .on(0, async || {
-            assert_eq!(rows().await?, [1, 2, 1, 0, 0, 1], "nothing written");
+            assert_eq!(rows().await?, [1, 2, 1, 0, 1, 2], "nothing written");
             Ok(())
         })
         .await

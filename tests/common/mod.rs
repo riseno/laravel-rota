@@ -308,6 +308,20 @@ pub async fn organization(name: &str) -> laravel_organization::Organization {
     .unwrap()
 }
 
+/// The rows of each of the package's tables, every organization's: with the guard off, so on
+/// PostgreSQL row-level security alone decides which it shows.
+#[cfg(feature = "organization")]
+pub async fn rows() -> laravel::Result<Vec<u64>> {
+    laravel_organization::without_organization_scope(async {
+        let mut rows = Vec::new();
+        for table in laravel_rota::TABLES {
+            rows.push(db::table(table).count().await?);
+        }
+        Ok(rows)
+    })
+    .await
+}
+
 static USERS: AtomicU64 = AtomicU64::new(0);
 
 pub async fn user(name: &str) -> User {
