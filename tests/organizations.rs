@@ -1,0 +1,267 @@
+//! The `organization` feature: each organization has rotas of its own, behind
+//! laravel-organization's guard, a queued listener runs in its rota's organization, and an
+//! organization's export and purge take its rota rows.
+
+#![cfg(feature = "organization")]
+
+mod common;
+
+use std::sync::Mutex;
+
+use common::{application, cluster, cluster_with, error, household, instant, organization};
+use laravel::db;
+use laravel::event::{Event, listener};
+use laravel::storage;
+use laravel::time::civil::date;
+use laravel_organization::{Organization, without_organization_scope};
+use laravel_rota::events::{InRotaOrganization, RotaChanged};
+use laravel_rota::prelude::*;
+
+/// Week on, week off from Monday 4 January 2027, `a` first.
+fn fortnightly(a: &impl HasRotas, b: &impl HasRotas) -> Pattern {
+    Pattern::week_on_week_off(a, b).starting(date(2027, 1, 4))
+}
+
+/// The rows of each of the package's tables, every organization's.
+async fn rows() -> laravel::Result<Vec<u64>> {
+    without_organization_scope(async {
+        let mut rows = Vec::new();
+        for table in laravel_rota::TABLES {
+            rows.push(db::table(table).count().await?);
+        }
+        Ok(rows)
+    })
+    .await
+}
+
+/// With another organization's rota in hand, every call finds nothing and changes nothing.
+#[tokio::test]
+async fn another_organizations_rota_is_out_of_reach() {
+    let cluster = cluster(1).await;
+    let (rota, a, b) = cluster
+        .on(0, async || {
+            let (a, b) = (household("Park Road").await, household("Jordan's").await);
+            let rota = Rota::create().pattern(fortnightly(&a, &b)).await?;
+            Ok((rota, a, b))
+        })
+        .await
+        .unwrap();
+    let globex = cluster
+        .app()
+        .scope(async || organization("Globex").await)
+        .await;
+
+    cluster
+        .app()
+        .scope(async || {
+            globex
+                .execute(async || {
+                    let missing = Error::RotaNotFound { rota: rota.id };
+                    assert!(Rota::find_in_organization(rota.id).await?.is_none());
+                    assert!(rota.members().await?.is_empty());
+                    assert_eq!(rota.on(date(2027, 1, 4)).await?, None);
+                    assert_eq!(rota.at(instant(common::NOW)).await?, None);
+                    assert!(
+                        rota.between(instant(common::NOW), instant("2027-01-18T00:00:00Z"))
+                            .await?
+                            .is_empty()
+                    );
+                    assert_eq!(
+                        error(
+                            rota.change(&b)
+                                .swap(date(2027, 1, 5), date(2027, 1, 6), &b)
+                                .await
+                        ),
+                        missing
+                    );
+                    assert_eq!(
+                        error(rota.change(&b).pattern(fortnightly(&b, &a)).await),
+                        missing
+                    );
+                    Ok(())
+                })
+                .await
+        })
+        .await
+        .unwrap();
+
+    cluster
+        .on(0, async || {
+            let kept = Rota::find_in_organization(rota.id)
+                .await?
+                .expect("Acme's rota");
+            assert_eq!(kept.version, 1);
+            assert!(
+                kept.on(date(2027, 1, 5))
+                    .await?
+                    .is_some_and(|member| member.is(&a))
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn outside_an_organization_every_call_fails_closed() {
+    let cluster = cluster(1).await;
+    let (rota, a, b) = cluster
+        .on(0, async || {
+            let (a, b) = (household("Park Road").await, household("Jordan's").await);
+            let rota = Rota::create().pattern(fortnightly(&a, &b)).await?;
+            Ok((rota, a, b))
+        })
+        .await
+        .unwrap();
+
+    cluster
+        .app()
+        .scope(async || {
+            let refusals = [
+                Rota::create().members([&a, &b]).await.map(drop),
+                Rota::find_in_organization(rota.id).await.map(drop),
+                rota.members().await.map(drop),
+                rota.on(date(2027, 1, 4)).await.map(drop),
+                rota.at(instant(common::NOW)).await.map(drop),
+                rota.between(instant(common::NOW), instant("2027-01-18T00:00:00Z"))
+                    .await
+                    .map(drop),
+                rota.change(&a)
+                    .swap(date(2027, 1, 5), date(2027, 1, 6), &b)
+                    .await
+                    .map(drop),
+                rota.change(&a).pattern(fortnightly(&b, &a)).await.map(drop),
+            ];
+            for (i, refused) in refusals.into_iter().enumerate() {
+                let refused = refused.expect_err("fails closed");
+                assert!(
+                    refused.to_string().contains("No organization is current"),
+                    "call {i}: {refused}"
+                );
+            }
+        })
+        .await;
+
+    cluster
+        .on(0, async || {
+            assert_eq!(rows().await?, [1, 2, 1, 0, 0, 1], "nothing written");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_export_has_an_organizations_rota_rows_and_a_purge_takes_them() {
+    let cluster = cluster(1).await;
+    let acme = cluster.organization.clone();
+    let globex = cluster
+        .app()
+        .scope(async || organization("Globex").await)
+        .await;
+    cluster
+        .app()
+        .scope(async || {
+            let (a, b) = (household("A").await, household("B").await);
+            globex
+                .execute(async || Rota::create().pattern(fortnightly(&a, &b)).await)
+                .await
+        })
+        .await
+        .unwrap();
+
+    cluster
+        .on(0, async || {
+            let _disk = storage::fake("local")?;
+            let (park_road, jordans, nana) = (
+                household("Park Road").await,
+                household("Jordan's").await,
+                household("Nana's").await,
+            );
+            let rota = Rota::create()
+                .name("Maya and Leo")
+                .meta(serde_json::json!({ "kids": ["Maya", "Leo"] }))
+                .by(&park_road)
+                .members([&park_road, &jordans])
+                .pattern(fortnightly(&park_road, &jordans))
+                .await?;
+            rota.change(&park_road)
+                .swap(date(2027, 1, 9), date(2027, 1, 10), &nana)
+                .await?;
+
+            // Every table's rows, as they're stored: nothing is sealed...
+            let export = acme.export().await?;
+            for (table, rows) in laravel_rota::TABLES.into_iter().zip([1, 3, 1, 1, 1, 2]) {
+                assert_eq!(
+                    export[table].as_array().map(Vec::len),
+                    Some(rows),
+                    "{table}"
+                );
+            }
+            assert_eq!(export["rota_rotas"][0]["name"], "Maya and Leo");
+            assert_eq!(export["rota_rotas"][0]["meta"]["kids"][1], "Leo");
+
+            acme.clone().purge().await?;
+
+            assert_eq!(rows().await?, [1, 2, 1, 0, 0, 1], "Globex's rota alone");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// What [`Handover`] found, in the organization it ran in.
+static FOUND: Mutex<Vec<(Option<i64>, Option<i64>)>> = Mutex::new(Vec::new());
+
+/// A queued listener as an app writes one: it loads the rota its event names.
+pub struct Handover;
+
+#[listener(queued)]
+impl Handover {
+    fn middleware(event: &RotaChanged) -> InRotaOrganization {
+        InRotaOrganization(event.organization_id)
+    }
+
+    async fn handle(event: Event<RotaChanged>) -> laravel::Result<()> {
+        let rota = Rota::find_in_organization(event.rota_id).await?;
+        let organization = Organization::current().map(|organization| organization.id);
+        FOUND
+            .lock()
+            .unwrap()
+            .push((organization, rota.map(|rota| rota.version)));
+        Ok(())
+    }
+}
+
+/// An event dispatched inside `organization.execute(..)`, as a scheduled command's is, reaches a
+/// queued listener without the organization (laravel-rust 0.4 runs after-commit work in a task
+/// of its own), so `InRotaOrganization` takes it from the event.
+#[tokio::test]
+async fn a_queued_listener_runs_in_its_rotas_organization_wherever_it_was_dispatched() {
+    let cluster = cluster_with(1, |url, _| {
+        application(url)
+            .with_providers(|providers| {
+                providers.add(RotaServiceProvider::new());
+            })
+            .with_events(|events, _| {
+                events.discover(env!("CARGO_CRATE_NAME"));
+            })
+    })
+    .await;
+
+    cluster
+        .on(0, async || {
+            let (a, b) = (household("A").await, household("B").await);
+            let rota = Rota::create().pattern(fortnightly(&a, &b)).await?;
+            rota.change(&a)
+                .swap(date(2027, 1, 5), date(2027, 1, 5), &b)
+                .await
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *FOUND.lock().unwrap(),
+        [(Some(cluster.organization.id), Some(2))]
+    );
+}

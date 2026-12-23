@@ -194,6 +194,87 @@ if proposal.is_open() { /* show Accept and Decline */ }
 
 Handovers are times of day in the rota's time zone, turned into instants with laravel-calendar's rule: a time the clocks skip keeps the offset from before the change (a 02:30 handover on the night New York goes forward happens at 03:30 EDT), and a time that happens twice is the first.
 
+## Organizations
+
+With the `organization` feature, each laravel-organization `Organization` has rotas of its own.
+
+```toml
+laravel-rota = { git = "https://github.com/riseno/laravel-rota", features = ["organization"] }
+```
+
+- **Rotas live in an organization:** a request behind `IdentifyOrganization`, a job with `InOrganization` (a rota event's queued listener with `InRotaOrganization`, below), or `organization.execute(..)`. Outside one, every call fails with `NoCurrentOrganization`, so nothing is read or written without one. A rota of another organization's is `Error::RotaNotFound` to a change, and reads as empty: no members, days or spans.
+- **Row-level security** on PostgreSQL: the tables are scoped, so turn it on for them in a migration of yours, and put `row_level_security()` on laravel-organization's provider:
+
+```rust,no_run
+// database/migrations/2027_01_01_000000_secure_rota_tables.rs
+# #[cfg(feature = "organization")]
+pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
+    for table in laravel_rota::TABLES {
+        laravel_organization::rls::enable(tx, table).await?;
+    }
+    Ok(())
+}
+```
+
+- **Queued listeners** of the package's events run in the rota's organization with `InRotaOrganization`, not laravel-organization's `InOrganization`. An event dispatched inside `organization.execute(..)`, as a scheduled command's is, reaches its queued listeners without the organization, as laravel-rust 0.4 runs after-commit work in a task of its own, outside `execute`. `InRotaOrganization` takes the organization from the event, wherever it was dispatched, and fails the job for good once the organization is trashed, deleted or suspended. Without the feature, leave `middleware` out.
+
+```rust,no_run
+# #[cfg(feature = "organization")]
+# mod example {
+use laravel::event::{Event, listener};
+use laravel_rota::Rota;
+use laravel_rota::events::{InRotaOrganization, RotaChanged};
+
+pub struct PushHandover;
+
+#[listener(queued)]
+impl PushHandover {
+    fn middleware(event: &RotaChanged) -> InRotaOrganization {
+        InRotaOrganization(event.organization_id)
+    }
+
+    async fn handle(event: Event<RotaChanged>) -> laravel::Result<()> {
+        // Loaded in the job, so names and meta never sit in the queue...
+        let rota = Rota::find_in_organization(event.rota_id).await?;
+        Ok(())
+    }
+}
+# }
+```
+
+- **Exports and purges** need nothing of yours: every table is a scoped model's, so `acme.export()` has each one's rows as they're stored, and `acme.purge()` deletes them.
+- **Nothing is sealed:** names, `meta`, notes and members' keys are stored as given. Keep what needs sealing out of `meta`, or seal it with `laravel_organization::encrypter()` first.
+
+## Many servers
+
+Every change to a rota locks its row, so its changes happen one at a time whichever server makes them: each takes the next `version`, none skipped or shared, a member joins once, and of two swaps of the same days, the one that committed last wins. On PostgreSQL and MySQL that's `SELECT .. FOR UPDATE`; SQLite takes its write lock when the transaction begins. Deadlock victims are retried up to five times. On MySQL the tables compare text as it's written (`utf8mb4_0900_bin`), not as its default collation does, so the keys `Kim` and `kim` are two members. CI runs the suite on SQLite, PostgreSQL 16 (as a role without `BYPASSRLS`) and MySQL 8.4, with tests that race changes and creates from three servers at once.
+
+## Errors
+
+A refusal is a `laravel_rota::Error` inside the `laravel::Error` the call returns, so a handler that returns it with `?` answers its status, and `Error::from_laravel` gets it back to match on. To a JSON request, `RotaServiceProvider` renders it with a short message and a code to match on:
+
+```json
+{ "message": "Not a member of this rota", "code": "rota.not_a_member" }
+```
+
+With `APP_DEBUG` on, the body also has a `"hint"` for the developer, which names keys and says what to do next, such as `household 0193… isn't a member of rota 0194…`; `error.hint()` gives it too. A page never shows it.
+
+| Error | Status | Code |
+| --- | --- | --- |
+| `RotaNotFound` | 404 | `rota.not_found` |
+| `ProposalNotFound` | 404 | `rota.proposal_not_found` |
+| `NotAMember` | 403 | `rota.not_a_member` |
+| `NotAllowed` | 403 | `rota.not_allowed` |
+| `ProposalClosed` | 409 | `rota.proposal_closed` |
+| `ProposalExpired` | 409 | `rota.proposal_expired` |
+| `Overlaps` | 409 | `rota.overlaps` |
+| `IdTaken` | 409 | `rota.id_taken` |
+| `InvalidTimeZone` | 422 | `rota.invalid_time_zone` |
+| `InvalidPattern` | 422 | `rota.invalid_pattern` |
+| `InvalidSwap` | 422 | `rota.invalid_swap` |
+| `EmptyChange` | 422 | `rota.empty_change` |
+| `InPast` | 422 | `rota.in_past` |
+
 ## License
 
 MIT

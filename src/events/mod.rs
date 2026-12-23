@@ -8,6 +8,8 @@ use laravel::queue::Queueable;
 use laravel::str::Uuid;
 
 use crate::ProposalStatus;
+#[cfg(feature = "organization")]
+pub use crate::integrations::organization::InRotaOrganization;
 
 /// A rota was made.
 #[derive(Clone, Debug, Event, Queueable)]
