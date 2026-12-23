@@ -10,13 +10,13 @@ use laravel::time::tz::TimeZone;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::events::RotaCreated;
+use crate::events::{RotaCreated, RotaDeleted, RotaUpdated};
 use crate::integrations::organization::organization;
-use crate::models::history::{self, Action};
+use crate::models::history::{self, Action, History};
 use crate::models::member::RotaMember;
 use crate::models::rows::{PatternRow, RotaRow, SwapRow};
 use crate::schedule::Schedule;
-use crate::{Error, HasRotas, Member, Pattern, PendingChange, Span};
+use crate::{Error, HasRotas, Member, Pattern, PendingChange, Span, Swap};
 
 /// How many times a transaction that locks a rota is tried, should the database make it a
 /// deadlock's victim.
@@ -52,7 +52,8 @@ pub struct Rota {
     pub time_zone: String,
     /// The application's own details, such as who it's for, `{}` for none.
     pub meta: Value,
-    /// Its version, up by one with every change: a pattern, a swap, a proposal or an answer.
+    /// Its version, up by one with every change: a pattern, a swap, a proposal, an answer, a new
+    /// name or new `meta`.
     pub version: i64,
     pub created_by_type: Option<String>,
     pub created_by_id: Option<String>,
@@ -146,6 +147,23 @@ impl Rota {
             .collect())
     }
 
+    /// Whether `member` is one of its [`members`](Self::members).
+    ///
+    /// ```no_run
+    /// # async fn example(rota: laravel_rota::Rota, jordans: impl laravel_rota::HasRotas) -> laravel::Result<()> {
+    /// if !rota.has_member(&jordans).await? {
+    ///     return Err(laravel::abort(403));
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the database can't be read.
+    pub async fn has_member(&self, member: impl Into<Member>) -> laravel::Result<bool> {
+        is_member(self.id, &member.into()).await
+    }
+
     /// Who has `day` after its handover, with the agreed swaps: `None` before its first pattern
     /// starts.
     ///
@@ -217,6 +235,158 @@ impl Rota {
         PendingChange::new(self.id, Member::of(by))
     }
 
+    /// Rename it, as `by`, who's kept in its history. It takes the next version.
+    ///
+    /// ```no_run
+    /// # async fn example(mut rota: laravel_rota::Rota, lead: impl laravel_rota::HasRotas) -> laravel::Result<()> {
+    /// rota.rename(&lead, "Platform on call").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RotaNotFound`] once it's deleted, and the database's.
+    pub async fn rename<M: HasRotas>(
+        &mut self,
+        by: &M,
+        name: impl Into<String>,
+    ) -> laravel::Result<()> {
+        self.update(Member::of(by), Some(name.into()), None).await
+    }
+
+    /// Replace its `meta`, the application's own details, as `by`, who's kept in its history.
+    /// It's stored as given, and takes the next version.
+    ///
+    /// ```no_run
+    /// # async fn example(mut rota: laravel_rota::Rota, home: impl laravel_rota::HasRotas) -> laravel::Result<()> {
+    /// rota.update_meta(&home, serde_json::json!({ "kids": [7, 8, 9] })).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RotaNotFound`] once it's deleted, and the database's.
+    pub async fn update_meta<M: HasRotas>(&mut self, by: &M, meta: Value) -> laravel::Result<()> {
+        self.update(Member::of(by), None, Some(meta)).await
+    }
+
+    /// Writes its name or its meta under its lock, with the next version and a line of history,
+    /// and reads it back.
+    async fn update(
+        &mut self,
+        by: Member,
+        name: Option<String>,
+        meta: Option<Value>,
+    ) -> laravel::Result<()> {
+        let id = self.id;
+        *self = db::transaction_with_attempts(ATTEMPTS, async |_| {
+            let rota = lock(id).await?;
+            let query = RotaRow::in_organization()?.filter(RotaRow::id.eq(id));
+            if let Some(name) = &name {
+                update!(query.clone() { name: name.as_str() }).await?;
+            }
+            if let Some(meta) = &meta {
+                update!(query { meta: meta.clone() }).await?;
+            }
+            let version = bump(&rota).await?;
+            history::record(id, None, Action::Updated, Some(&by), version).await?;
+            RotaUpdated {
+                organization_id: rota.organization_id,
+                rota_id: id,
+                version,
+            }
+            .dispatch()
+            .await?;
+            lock(id).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Delete it, with its members, patterns, swaps, proposals and history.
+    ///
+    /// ```no_run
+    /// # async fn example(rota: laravel_rota::Rota) -> laravel::Result<()> {
+    /// rota.delete().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RotaNotFound`] once it's deleted, and the database's.
+    pub async fn delete(self) -> laravel::Result<()> {
+        db::transaction_with_attempts(ATTEMPTS, async |_| {
+            let rota = lock(self.id).await?;
+            // The foreign keys take its other rows with it...
+            RotaRow::in_organization()?
+                .filter(RotaRow::id.eq(rota.id))
+                .delete()
+                .await?;
+            RotaDeleted {
+                organization_id: rota.organization_id,
+                rota_id: rota.id,
+            }
+            .dispatch()
+            .await
+        })
+        .await
+    }
+
+    /// Its patterns, the earliest start first, each in effect until the next one starts: with
+    /// [`swaps`](Self::swaps), all a client needs to work out who has which day itself.
+    ///
+    /// ```no_run
+    /// # async fn example(rota: laravel_rota::Rota) -> laravel::Result<()> {
+    /// let body = serde_json::json!({ "rota": rota, "patterns": rota.patterns().await?, "swaps": rota.swaps().await? });
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the database can't be read.
+    pub async fn patterns(&self) -> laravel::Result<Vec<Pattern>> {
+        let rows = PatternRow::in_organization()?
+            .filter(PatternRow::rota_id.eq(self.id))
+            .order_by(PatternRow::starts_on)
+            .get()
+            .await?;
+        Ok(rows.into_iter().map(|row| row.pattern.0).collect())
+    }
+
+    /// Its agreed swaps, in the order they were made: a later one wins over an earlier one on
+    /// the days they share.
+    ///
+    /// ```no_run
+    /// # async fn example(rota: laravel_rota::Rota) -> laravel::Result<()> {
+    /// let swaps = rota.swaps().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the database can't be read.
+    pub async fn swaps(&self) -> laravel::Result<Vec<Swap>> {
+        // ponytail: every swap the rota ever had; read a window around the days asked about
+        // when rotas collect thousands.
+        let rows = SwapRow::in_organization()?
+            .filter(SwapRow::rota_id.eq(self.id))
+            .order_by(SwapRow::id)
+            .get()
+            .await?;
+        Ok(rows.iter().map(SwapRow::swap).collect())
+    }
+
+    /// Its history, oldest first: what happened, who did it and when.
+    ///
+    /// ```no_run
+    /// # async fn example(rota: laravel_rota::Rota) -> laravel::Result<()> {
+    /// let recent = rota.history().latest().limit(20).get().await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn history(&self) -> History {
+        History::of(self.id)
+    }
+
     /// Its time zone.
     pub(crate) fn zone(&self) -> laravel::Result<TimeZone> {
         zone(&self.time_zone)
@@ -224,21 +394,10 @@ impl Rota {
 
     /// Its patterns and swaps, to read who has it when.
     pub(crate) async fn schedule(&self) -> laravel::Result<Schedule> {
-        let patterns = PatternRow::in_organization()?
-            .filter(PatternRow::rota_id.eq(self.id))
-            .get()
-            .await?;
-        // ponytail: every swap the rota ever had; read a window around the days asked about
-        // when rotas collect thousands.
-        let swaps = SwapRow::in_organization()?
-            .filter(SwapRow::rota_id.eq(self.id))
-            .order_by(SwapRow::id)
-            .get()
-            .await?;
         Ok(Schedule::new(
             self.zone()?,
-            patterns.into_iter().map(|row| row.pattern.0).collect(),
-            swaps.iter().map(SwapRow::swap).collect(),
+            self.patterns().await?,
+            self.swaps().await?,
         ))
     }
 }
@@ -273,18 +432,22 @@ pub(crate) async fn bump(rota: &Rota) -> laravel::Result<i64> {
     Ok(version)
 }
 
+/// Whether `member` is one of `rota`'s.
+async fn is_member(rota: Uuid, member: &Member) -> laravel::Result<bool> {
+    RotaMember::in_organization()?
+        .filter(
+            RotaMember::rota_id.eq(rota)
+                & RotaMember::member_type.eq(member.member_type.as_str())
+                & RotaMember::member_id.eq(member.member_id.as_str()),
+        )
+        .exists()
+        .await
+}
+
 /// Adds the members it doesn't have yet, under the rota's lock or as it's made.
 pub(crate) async fn add_members(rota: Uuid, members: &[Member]) -> laravel::Result<()> {
     for member in members {
-        let known = RotaMember::in_organization()?
-            .filter(
-                RotaMember::rota_id.eq(rota)
-                    & RotaMember::member_type.eq(member.member_type.as_str())
-                    & RotaMember::member_id.eq(member.member_id.as_str()),
-            )
-            .exists()
-            .await?;
-        if !known {
+        if !is_member(rota, member).await? {
             create!(RotaMember {
                 rota_id: rota,
                 member_type: &member.member_type,

@@ -2,12 +2,14 @@ use std::future::Future;
 
 use laravel::db::{self, col};
 use laravel::model::{Model, model};
+use laravel::pagination::Paginator;
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::Proposal;
+use crate::models::rows::RotaRow;
+use crate::{Error, Proposal, Rota};
 
 /// Who has days in a rota: a model's morph name, such as `household`, and its key as text, so any
 /// key type fits. A `u64` user 42 is `user` and `"42"`.
@@ -111,6 +113,22 @@ impl From<&Member> for Member {
 /// Override [`can_answer`](Self::can_answer) to say who may accept or decline a proposal: by
 /// default, any member of its rota but the one who proposed it.
 pub trait HasRotas: Model {
+    /// The rotas it's a member of, the oldest first: read them, or find the one a route was asked
+    /// for.
+    ///
+    /// ```no_run
+    /// # async fn example(home: impl laravel_rota::HasRotas, id: laravel::str::Uuid) -> laravel::Result<()> {
+    /// let rotas = home.rotas().get().await?;
+    /// let rota = home.rotas().find_or_fail(id).await?;    // a 404 unless it's a member
+    /// # Ok(()) }
+    /// ```
+    fn rotas(&self) -> Rotas {
+        Rotas {
+            member: Member::of(self),
+            limit: None,
+        }
+    }
+
     /// Whether it may accept or decline `proposal`, a member of its rota. By default, when
     /// someone else proposed it.
     ///
@@ -136,6 +154,94 @@ pub trait HasRotas: Model {
     ) -> impl Future<Output = laravel::Result<bool>> + Send {
         let other = !proposal.is_by(self);
         async move { Ok(other) }
+    }
+}
+
+/// A member's rotas, which [`HasRotas::rotas`] returns: the oldest first. A route starts from
+/// [`find_or_fail`](Self::find_or_fail), so a rota is out of reach of anyone who isn't in it.
+///
+/// ```no_run
+/// # async fn example(home: impl laravel_rota::HasRotas, id: laravel::str::Uuid) -> laravel::Result<()> {
+/// let rota = home.rotas().find_or_fail(id).await?;
+/// let page = home.rotas().paginate(25).await?;
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug)]
+#[must_use = "rotas are read when `get`, `find` or `paginate` is awaited"]
+pub struct Rotas {
+    member: Member,
+    limit: Option<u64>,
+}
+
+impl Rotas {
+    /// At most `count` of them.
+    pub fn limit(mut self, count: u64) -> Self {
+        self.limit = Some(count);
+        self
+    }
+
+    /// The rotas.
+    ///
+    /// # Errors
+    ///
+    /// When the database can't be read, and with the `organization` feature, when no
+    /// organization is current.
+    pub async fn get(self) -> laravel::Result<Vec<Rota>> {
+        let mut query = self.query()?;
+        if let Some(limit) = self.limit {
+            query = query.limit(limit);
+        }
+        Ok(query.get().await?.into_iter().map(Rota::from).collect())
+    }
+
+    /// The rota `id`, while the member is in it.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get)'s.
+    pub async fn find(self, id: Uuid) -> laravel::Result<Option<Rota>> {
+        let row = self.query()?.filter(RotaRow::id.eq(id)).first().await?;
+        Ok(row.map(Rota::from))
+    }
+
+    /// The rota `id`, or [`Error::RotaNotFound`], a `404`, unless the member is in it: where a
+    /// route starts.
+    ///
+    /// ```no_run
+    /// # async fn example(home: impl laravel_rota::HasRotas, id: laravel::str::Uuid) -> laravel::Result<()> {
+    /// let rota = home.rotas().find_or_fail(id).await?;
+    /// let now = rota.at(laravel::now()).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RotaNotFound`], and [`get`](Self::get)'s.
+    pub async fn find_or_fail(self, id: Uuid) -> laravel::Result<Rota> {
+        self.find(id)
+            .await?
+            .ok_or_else(|| Error::RotaNotFound { rota: id }.into())
+    }
+
+    /// A page of `per_page` rotas, from the request's `page` parameter.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get)'s.
+    pub async fn paginate(self, per_page: u64) -> laravel::Result<Paginator<Rota>> {
+        Ok(self.query()?.paginate(per_page).await?.map(Rota::from))
+    }
+
+    fn query(&self) -> laravel::Result<db::Builder<RotaRow>> {
+        let rotas = RotaMember::in_organization()?
+            .filter(
+                RotaMember::member_type.eq(self.member.member_type.as_str())
+                    & RotaMember::member_id.eq(self.member.member_id.as_str()),
+            )
+            .select_column(RotaMember::rota_id);
+        Ok(RotaRow::in_organization()?
+            .filter(RotaRow::id.is_in(rotas))
+            .order_by(RotaRow::id))
     }
 }
 

@@ -6,7 +6,9 @@ pub(crate) mod rota;
 pub(crate) mod rows;
 
 pub use change::PendingChange;
+pub use history::History;
 pub use history::{Action, HistoryEntry};
+pub use member::Rotas;
 pub use member::{HasRotas, Member};
 pub use proposal::{Change, Proposal, ProposalStatus};
 pub use rota::{PendingRota, Rota};

@@ -43,3 +43,19 @@ pub struct ProposalAnswered {
     pub proposal_id: Uuid,
     pub status: ProposalStatus,
 }
+
+/// A rota was renamed or given new `meta`.
+#[derive(Clone, Debug, Event, Queueable)]
+pub struct RotaUpdated {
+    pub organization_id: i64,
+    pub rota_id: Uuid,
+    /// The rota's version after it.
+    pub version: i64,
+}
+
+/// A rota was deleted, with its members, patterns, swaps, proposals and history.
+#[derive(Clone, Debug, Event, Queueable)]
+pub struct RotaDeleted {
+    pub organization_id: i64,
+    pub rota_id: Uuid,
+}
