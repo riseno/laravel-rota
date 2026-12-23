@@ -104,7 +104,7 @@ async fn another_organizations_rota_is_out_of_reach() {
                         error(rota.clone().update_meta(&a, serde_json::json!({})).await),
                         missing
                     );
-                    assert_eq!(error(rota.clone().delete().await), missing);
+                    assert_eq!(error(rota.clone().delete(&a).await), missing);
                     Ok(())
                 })
                 .await
@@ -176,7 +176,7 @@ async fn outside_an_organization_every_call_fails_closed() {
                 proposal.withdraw(&a).await.map(drop),
                 rota.clone().rename(&a, "Ours").await,
                 rota.clone().update_meta(&a, serde_json::json!({})).await,
-                rota.clone().delete().await,
+                rota.clone().delete(&a).await,
             ];
             for (i, refused) in refusals.into_iter().enumerate() {
                 let refused = refused.expect_err("fails closed");
@@ -237,7 +237,7 @@ async fn an_export_has_an_organizations_rota_rows_and_a_purge_takes_them() {
 
             // Every table's rows, as they're stored: nothing is sealed...
             let export = acme.export().await?;
-            for (table, rows) in laravel_rota::TABLES.into_iter().zip([1, 3, 1, 1, 1, 2]) {
+            for (table, rows) in laravel_rota::TABLES.into_iter().zip([1, 2, 1, 1, 1, 2]) {
                 assert_eq!(
                     export[table].as_array().map(Vec::len),
                     Some(rows),

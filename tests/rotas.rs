@@ -118,7 +118,7 @@ async fn members_may_be_any_model_with_any_key() {
 }
 
 #[tokio::test]
-async fn a_rotas_members_are_those_it_was_given_and_those_its_days_go_to() {
+async fn a_rotas_members_are_those_it_was_given_and_those_its_patterns_name() {
     let cluster = cluster(1).await;
     cluster
         .on(0, async || {
@@ -134,10 +134,7 @@ async fn a_rotas_members_are_those_it_was_given_and_those_its_days_go_to() {
             );
 
             rota.change(&park_road)
-                .pattern(Pattern::week_on_week_off(&jordans, &park_road).starting(date(2027, 1, 4)))
-                .await?;
-            rota.change(&park_road)
-                .swap(date(2027, 1, 9), date(2027, 1, 9), &nana)
+                .pattern(Pattern::cycle([&jordans, &park_road, &nana]).starting(date(2027, 1, 4)))
                 .await?;
 
             assert_eq!(

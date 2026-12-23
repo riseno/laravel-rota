@@ -39,7 +39,7 @@ async fn straight_changes_from_three_servers_each_take_the_next_version() {
         .await
         .unwrap();
 
-    // 24 swaps, each of a day of its own to C, a new member, and of the shared day, and 6 new
+    // 24 swaps, each of a day of its own to C, who isn't a member, and of the shared day, and 6 new
     // patterns from one day, all at once...
     let results = cluster
         .race(30, |i| {
@@ -94,16 +94,14 @@ async fn straight_changes_from_three_servers_each_take_the_next_version() {
                 })
                 .expect("a swap");
             assert_eq!(rota.on(SHARED).await?, Some(last));
-            // ...each pattern replaced the one before it, and each member joined once.
+            // ...each pattern replaced the one before it, and each member joined once: C has days
+            // and no say.
             assert!(
                 rota.on(date(2027, 2, 8))
                     .await?
                     .is_some_and(|member| member.is(&a))
             );
-            assert_eq!(
-                rota.members().await?,
-                [Member::of(&a), Member::of(&b), Member::of(&c)]
-            );
+            assert_eq!(rota.members().await?, [Member::of(&a), Member::of(&b)]);
             Ok(())
         })
         .await

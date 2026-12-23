@@ -57,10 +57,14 @@ impl Member {
     }
 
     /// The model it is, when it's an `M`: `None` for another kind of model, or one that's gone.
+    /// It reads the model's table on the default connection, past the model's own scopes, so a
+    /// model that belongs to a laravel-organization organization is refused by its guard: read
+    /// that one through its scope, as `Household::scoped().find(..)` with `member_id`.
     ///
     /// # Errors
     ///
-    /// When the database can't be read.
+    /// When the database can't be read, and laravel-organization's `UnscopedQuery` for a model
+    /// that belongs to an organization.
     pub async fn model<M: Model>(&self) -> laravel::Result<Option<M>> {
         if self.member_type != M::META.morph {
             return Ok(None);
@@ -245,7 +249,7 @@ impl Rotas {
     }
 }
 
-/// A row of `rota_members`: every member a rota's patterns and swaps have named.
+/// A row of `rota_members`: every member named when a rota was made or in its patterns.
 #[cfg_attr(
     feature = "organization",
     laravel_organization::belongs_to_organization

@@ -106,10 +106,15 @@ impl Schedule {
     /// before the first pattern starts.
     pub(crate) fn on(&self, day: Date) -> Option<&Member> {
         let pattern = self.pattern_on(day)?;
-        match self.swaps.iter().rev().find(|swap| swap.covers(day)) {
+        match self.swap_on(day) {
             Some(swap) => Some(&swap.member),
             None => pattern.member_on(day),
         }
+    }
+
+    /// The swap that has `day`: the latest made of those that cover it.
+    fn swap_on(&self, day: Date) -> Option<&Swap> {
+        self.swaps.iter().rev().find(|swap| swap.covers(day))
     }
 
     /// When `day`'s member takes over: its pattern's handover time that day, in the rota's zone.
@@ -166,13 +171,11 @@ impl Schedule {
         })
     }
 
-    /// Whether `day` is one of a stretch where `member` has every day: under no swap, in a
-    /// pattern of theirs alone. Such a stretch lasts until the next pattern or swap.
-    fn steady(&self, day: Date, member: &Member) -> bool {
-        !self.swaps.iter().any(|swap| swap.covers(day))
-            && self
-                .pattern_on(day)
-                .is_some_and(|pattern| pattern.members() == std::slice::from_ref(member))
+    /// Whether `day`'s pattern is `member`'s alone, so they have each of its days no swap has,
+    /// until the next pattern or swap starts.
+    fn alone(&self, day: Date, member: &Member) -> bool {
+        self.pattern_on(day)
+            .is_some_and(|pattern| pattern.members() == std::slice::from_ref(member))
     }
 
     /// The first day after `day` that's someone else's, `None` when none ever is.
@@ -183,13 +186,20 @@ impl Schedule {
             if self.on(next) != Some(member) {
                 return Some(next);
             }
-            next = if self.steady(next, member) {
-                // The next pattern's start or swap's, if any...
-                let pattern = self.patterns.iter().filter_map(Pattern::starts_on);
-                let swaps = self.swaps.iter().map(|swap| swap.starts_on);
-                pattern.chain(swaps).filter(|start| *start > next).min()?
-            } else {
-                step(next, 1)?
+            // Past the days they surely keep, rather than a day at a time, however many years
+            // that is: under a swap, to its end or the next swap's start, and in a pattern of
+            // theirs alone, to the next pattern's or swap's start...
+            let swaps = self.swaps.iter().map(|swap| swap.starts_on);
+            next = match self.swap_on(next) {
+                Some(swap) => swaps
+                    .chain(step(swap.ends_on, 1))
+                    .filter(|start| *start > next)
+                    .min()?,
+                None if self.alone(next, member) => {
+                    let patterns = self.patterns.iter().filter_map(Pattern::starts_on);
+                    swaps.chain(patterns).filter(|start| *start > next).min()?
+                }
+                None => step(next, 1)?,
             };
         }
     }
@@ -205,19 +215,21 @@ impl Schedule {
             if self.on(before) != member {
                 return first;
             }
-            first = match member.filter(|member| self.steady(before, member)) {
-                // Back to where the stretch starts: its pattern's start, or the day after the
-                // swap before it...
-                Some(_) => {
+            // Back to where the days they surely kept start: the start of the swap that has
+            // them, or of a pattern of theirs alone, but no further than the day after a swap
+            // that ends before them...
+            let ended = self
+                .swaps
+                .iter()
+                .filter(|swap| swap.ends_on < before)
+                .filter_map(|swap| step(swap.ends_on, 1));
+            first = match (self.swap_on(before), member) {
+                (Some(swap), _) => ended.fold(swap.starts_on, Ord::max),
+                (None, Some(member)) if self.alone(before, member) => {
                     let pattern = self.pattern_on(before).and_then(Pattern::starts_on);
-                    let swaps = self
-                        .swaps
-                        .iter()
-                        .filter(|swap| swap.ends_on < before)
-                        .filter_map(|swap| step(swap.ends_on, 1));
-                    pattern.into_iter().chain(swaps).max().unwrap_or(before)
+                    ended.chain(pattern).max().unwrap_or(before)
                 }
-                None => before,
+                _ => before,
             };
         }
     }
@@ -560,6 +572,47 @@ mod tests {
         let span = london.at(instant("2027-03-25T12:00:00Z")).unwrap();
         assert_eq!(span.starts_at, instant("2027-03-22T17:00:00Z"));
         assert_eq!(span.ends_at, Some(instant("2027-03-29T16:00:00Z")));
+    }
+
+    /// The spans jump across a swap's days rather than walk them, so check them against a walk:
+    /// each run of one member's days, through swaps inside, over and after one another.
+    #[test]
+    fn spans_jump_across_swaps_to_where_a_walk_finds_the_member_changes() {
+        let (a, b) = homes();
+        let c = Member::new("household", "3");
+        let schedule = custody(vec![
+            Swap::new(date(2027, 1, 10), date(2027, 6, 30), &c),
+            Swap::new(date(2027, 2, 1), date(2027, 2, 3), &b),
+            Swap::new(date(2027, 1, 5), date(2027, 1, 20), &a),
+            Swap::new(date(2027, 3, 1), date(2027, 3, 1), &c),
+            Swap::new(date(2027, 6, 20), date(2027, 7, 10), &b),
+        ]);
+        let mut runs: Vec<(Date, Member)> = Vec::new();
+        let mut day = date(2027, 1, 4);
+        while day <= date(2027, 8, 31) {
+            let member = schedule.on(day).unwrap();
+            if runs.last().is_none_or(|(_, last)| last != member) {
+                runs.push((day, member.clone()));
+            }
+            day = step(day, 1).unwrap();
+        }
+        let walked: Vec<Span> = runs
+            .windows(2)
+            .map(|pair| Span {
+                member: pair[0].1.clone(),
+                starts_at: schedule.handover(pair[0].0).unwrap(),
+                ends_at: schedule.handover(pair[1].0),
+            })
+            .collect();
+
+        let until = schedule.handover(runs.last().unwrap().0).unwrap();
+        assert_eq!(schedule.between(walked[0].starts_at, until), walked);
+        // ...and from inside each run, back to its start.
+        for span in &walked {
+            let hour = laravel::time::Span::new().hours(1);
+            let inside = span.ends_at.unwrap().checked_sub(hour).unwrap();
+            assert_eq!(schedule.at(inside).as_ref(), Some(span));
+        }
     }
 
     #[test]

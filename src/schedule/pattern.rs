@@ -352,14 +352,18 @@ impl TryFrom<Stored> for Pattern {
                 .ok_or_else(|| format!("`{name}` isn't a weekday"))?;
             handover_on[day] = Some(at);
         }
+        // Its members from its days, as a template's are: each once, and none without a day, so
+        // a member listed with no day doesn't join a rota with it...
+        let days = stored
+            .days
+            .iter()
+            .map(|place| stored.members[*place].clone());
         Ok(Self {
-            members: stored.members,
-            days: stored.days,
             starts_on: stored.starts_on,
             anchor_on: stored.anchor_on,
-            weekly: false,
             handover_at: stored.handover_at,
             handover_on,
+            ..Self::new(days, false)
         })
     }
 }

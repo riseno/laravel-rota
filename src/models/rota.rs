@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::events::{RotaCreated, RotaDeleted, RotaUpdated};
 use crate::integrations::organization::organization;
+use crate::models::change::membership;
 use crate::models::history::{self, Action, History};
 use crate::models::member::RotaMember;
 use crate::models::rows::{PatternRow, RotaRow, SwapRow};
@@ -124,7 +125,8 @@ impl Rota {
     }
 
     /// Its members, in the order they joined: those given with
-    /// [`members`](PendingRota::members), and everyone its patterns and swaps gave days to.
+    /// [`members`](PendingRota::members), and everyone its patterns gave days to. A swap gives days
+    /// and no say, so its member isn't one by that.
     ///
     /// ```no_run
     /// # async fn example(rota: laravel_rota::Rota) -> laravel::Result<()> {
@@ -221,8 +223,8 @@ impl Rota {
         Ok(self.schedule().await?.between(from.into(), until.into()))
     }
 
-    /// Start a change from `by` that's made straight away, with no one's answer: for a rota one
-    /// side runs, such as an on-call rota its lead keeps. Await it for its
+    /// Start a change from `by`, a member, that's made straight away, with no one's answer: for a
+    /// rota one side runs, such as an on-call rota its lead keeps. Await it for its
     /// [`Proposal`](crate::Proposal), accepted as it's made.
     ///
     /// ```no_run
@@ -235,7 +237,7 @@ impl Rota {
         PendingChange::new(self.id, Member::of(by))
     }
 
-    /// Rename it, as `by`, who's kept in its history. It takes the next version.
+    /// Rename it, as `by`, a member, who's kept in its history. It takes the next version.
     ///
     /// ```no_run
     /// # async fn example(mut rota: laravel_rota::Rota, lead: impl laravel_rota::HasRotas) -> laravel::Result<()> {
@@ -245,7 +247,7 @@ impl Rota {
     ///
     /// # Errors
     ///
-    /// [`Error::RotaNotFound`] once it's deleted, and the database's.
+    /// [`Error::NotAMember`], [`Error::RotaNotFound`] once it's deleted, and the database's.
     pub async fn rename<M: HasRotas>(
         &mut self,
         by: &M,
@@ -254,8 +256,8 @@ impl Rota {
         self.update(Member::of(by), Some(name.into()), None).await
     }
 
-    /// Replace its `meta`, the application's own details, as `by`, who's kept in its history.
-    /// It's stored as given, and takes the next version.
+    /// Replace its `meta`, the application's own details, as `by`, a member, who's kept in its
+    /// history. It's stored as given, and takes the next version.
     ///
     /// ```no_run
     /// # async fn example(mut rota: laravel_rota::Rota, home: impl laravel_rota::HasRotas) -> laravel::Result<()> {
@@ -265,7 +267,7 @@ impl Rota {
     ///
     /// # Errors
     ///
-    /// [`Error::RotaNotFound`] once it's deleted, and the database's.
+    /// [`Error::NotAMember`], [`Error::RotaNotFound`] once it's deleted, and the database's.
     pub async fn update_meta<M: HasRotas>(&mut self, by: &M, meta: Value) -> laravel::Result<()> {
         self.update(Member::of(by), None, Some(meta)).await
     }
@@ -281,6 +283,7 @@ impl Rota {
         let id = self.id;
         *self = db::transaction_with_attempts(ATTEMPTS, async |_| {
             let rota = lock(id).await?;
+            membership(id, &by).await?;
             let query = RotaRow::in_organization()?.filter(RotaRow::id.eq(id));
             if let Some(name) = &name {
                 update!(query.clone() { name: name.as_str() }).await?;
@@ -303,20 +306,22 @@ impl Rota {
         Ok(())
     }
 
-    /// Delete it, with its members, patterns, swaps, proposals and history.
+    /// Delete it, as `by`, a member, with its members, patterns, swaps, proposals and history.
     ///
     /// ```no_run
-    /// # async fn example(rota: laravel_rota::Rota) -> laravel::Result<()> {
-    /// rota.delete().await?;
+    /// # async fn example(rota: laravel_rota::Rota, home: impl laravel_rota::HasRotas) -> laravel::Result<()> {
+    /// rota.delete(&home).await?;
     /// # Ok(()) }
     /// ```
     ///
     /// # Errors
     ///
-    /// [`Error::RotaNotFound`] once it's deleted, and the database's.
-    pub async fn delete(self) -> laravel::Result<()> {
+    /// [`Error::NotAMember`], [`Error::RotaNotFound`] once it's deleted, and the database's.
+    pub async fn delete<M: HasRotas>(self, by: &M) -> laravel::Result<()> {
+        let by = Member::of(by);
         db::transaction_with_attempts(ATTEMPTS, async |_| {
             let rota = lock(self.id).await?;
+            membership(rota.id, &by).await?;
             // The foreign keys take its other rows with it...
             RotaRow::in_organization()?
                 .filter(RotaRow::id.eq(rota.id))
@@ -545,7 +550,7 @@ impl PendingRota {
 
     /// Add `members`, models of one type, before any pattern gives them days: so a rota can start
     /// with no pattern, and its first one be proposed by one member to the others. A pattern's
-    /// and a swap's members join by themselves. Call it again for another type.
+    /// members join by themselves, and a swap's don't. Call it again for another type.
     ///
     /// ```no_run
     /// # async fn example<H: laravel_rota::HasRotas>(park_road: H, jordans: H) -> laravel::Result<()> {

@@ -49,6 +49,7 @@ Every type, method, event, table and message is in the [reference](docs/api.md).
 - [Change it straight away](#change-it-straight-away)
 - [Find a member's rotas](#find-a-members-rotas)
 - [Rename, meta and delete](#rename-meta-and-delete)
+- [Who may do what](#who-may-do-what)
 - [History](#history)
 - [Events](#events)
 - [When a call is refused](#when-a-call-is-refused)
@@ -131,7 +132,8 @@ let rota = Rota::create()
 - **`.starting(day)`** is required: the first day the pattern is in effect. The weekly templates' cycle starts on the Monday on or before it. `.anchored_on(day)` starts the cycle elsewhere, to keep a rotation's turn across a change that starts mid-cycle.
 - **Handovers** happen at midnight unless `.handover_at(time)` says otherwise, and `.handover_on(weekday, time)` gives a weekday its own time, such as Monday's school drop-off.
 - **A day belongs to the member who has it after that day's handover.** They take over at its handover time and keep it until the handover of the next day that's someone else's.
-- **Members** are the models given with `.members([..])`, of one type per call, and everyone a pattern or a swap gives days to. Each is kept as its morph name and its key as text. In 0.1 a member stays one.
+- **Members** are the models given with `.members([..])`, of one type per call, and everyone a pattern gives days to. Each is kept as its morph name and its key as text. In 0.1 a member stays one.
+- **A swap gives days, not a say:** its member, such as a grandparent given a weekend, has those days and isn't a member by that, so they can't propose, answer or change the rota.
 - **A rota may start with members and no pattern,** so its first pattern can be proposed by one member and accepted by another, as two homes sharing children agree on one.
 - **`by`** is kept as the creator and in the history. It doesn't make them a member.
 - **Refused:** an unknown time zone (`InvalidTimeZone`), and a pattern with no start, or a cycle of more than 28 days (`InvalidPattern`).
@@ -164,7 +166,7 @@ let body = serde_json::json!({
 
 - **`on(day)`** is `None` before the first pattern starts, and **`at(instant)`** before the first handover.
 - **`between`** gives whole spans: the first may start before `from`, and the last end after `until`. A span is exact however long, across pattern changes and swaps.
-- **`span.member.is(&model)`** says whether it's that model, and **`model::<M>()`** loads it: `None` for another kind of model, or one that's gone.
+- **`span.member.is(&model)`** says whether it's that model, and **`model::<M>()`** loads it: `None` for another kind of model, or one that's gone. A model that belongs to a laravel-organization organization is refused there by its guard, so read it through its own scope, as `Household::scoped().find(..)` with `span.member.member_id`.
 - **`patterns()`** come earliest first, each in effect until the next one starts. **`swaps()`** come in the order they were agreed, and a later one wins on the days they share.
 - **The JSON is compact,** so a phone can do the same sum offline. A pattern is `{starts_on, anchor_on, members: [{member_type, member_id}], days: [0, 0, 1, ..], handover_at: "17:00:00", handover_on: {"monday": "08:30:00"}}`, and a swap is `{starts_on, ends_on, member}`. Both read back with serde, and `rota.version` makes an ETag.
 
@@ -193,10 +195,10 @@ let one = rota.proposals().find_or_fail(proposal.id).await?;  // a 404 for anoth
 ```
 
 - **Proposing** needs a member of the rota, or it's `NotAMember`. A new pattern is proposed the same way, with `.pattern(..)`, and so can a rota's first.
-- **Answering.** Accepting and declining are for another member by default: override `HasRotas::can_answer` to say who, such as a lead. Only the proposer may withdraw. Anyone else is `NotAllowed`, and a proposal answered already is `ProposalClosed`.
+- **Answering.** Accepting and declining are for another member by default, which suits two sides. With more members, any of them but the proposer may answer, so override `HasRotas::can_answer` to say who, such as a lead. Only the proposer may withdraw. Anyone else is `NotAllowed`, someone who isn't a member is `NotAMember`, and a proposal answered already is `ProposalClosed`.
 - **Accepting** checks again that the change starts today or later in the rota's time zone (`InPast`), then puts it in the rota under the rota's lock, so of two answers at once, one wins and the other is `ProposalClosed`.
 - **Overlaps.** A swap that shares a day with another open swap proposal is refused, and so is a new pattern while another is open (`Overlaps`): answer or withdraw that first. Accepted swaps don't count, as a later swap wins on the days they share, so a swap can be swapped back.
-- **Retries.** `.id(uuid)` with a new UUID for each change makes a retry, from the same member to the same rota, on any server, return what the first try made, whatever it's become since. Anyone else's, or another rota's, is `IdTaken`.
+- **Retries.** `.id(uuid)` with a new UUID for each change makes a retry, from the same member to the same rota, on any server, return what the first try made, whatever it's become since. Anyone else's, or another rota's, is `IdTaken`, in another organization's too, so a client makes each ID a new random UUID (v4 or v7), never one worked out from the change.
 - **Every step** takes the rota's next version, a line of history and an event: `ProposalMade`, then `ProposalAnswered` with the answer, and `RotaChanged` too when it's accepted.
 
 ```rust,no_run
@@ -253,7 +255,7 @@ rota.change(&lead)
 ```
 
 - **A straight change is a proposal accepted as it's made,** so it returns a `Proposal`, its history line points to it, and `RotaChanged` is dispatched. `.note(..)` and `.id(..)` work as they do for a proposal.
-- **`by` isn't checked:** the lead may run a rota they're not in. The application decides who may change, rename or delete a rota. Open proposals don't hold a straight change up.
+- **`by` must be a member** (`NotAMember`): a lead who runs a rota without days in it is named with `.members([&lead])` when it's made. The application decides which members may change it straight away, and open proposals don't hold a straight change up.
 - **A change starts today or later** in the rota's time zone (`InPast`): past days keep what they had. A swap needs a pattern from its first day (`InvalidSwap`).
 - **A new pattern** replaces the patterns that start on or after it. The days before keep theirs.
 
@@ -282,13 +284,30 @@ let members = rota.members().await?;                // Vec<Member>, in the order
 # async fn example(mut rota: Rota, park_road: impl HasRotas) -> laravel::Result<()> {
 rota.rename(&park_road, "Maya, Leo and Sam").await?;                          // RotaUpdated
 rota.update_meta(&park_road, serde_json::json!({ "kids": [7, 8, 9] })).await?;
-rota.delete().await?;                         // with its members, patterns, swaps, proposals and history
+rota.delete(&park_road).await?;               // with its members, patterns, swaps, proposals and history
 # Ok(()) }
 ```
 
 - **`rename` and `update_meta`** take the next version, add a history line as `by` and reload `rota`. `meta` is stored as given.
 - **`delete`** takes every row of the rota with it, and dispatches `RotaDeleted`. A second delete is `RotaNotFound`.
-- **`by` isn't checked** here either: the application decides who may.
+- **`by` must be a member** here too, or it's `NotAMember`: the application decides which members may.
+
+## Who may do what
+
+```rust,no_run
+# use laravel_rota::prelude::*;
+# async fn example(home: impl HasRotas, rota_id: laravel::str::Uuid, proposal_id: laravel::str::Uuid) -> laravel::Result<()> {
+// POST /custody/{rota}/proposals/{proposal}/accept, by a parent of `home`
+let rota = home.rotas().find_or_fail(rota_id).await?;              // a 404 unless the home is in it
+let proposal = rota.proposals().find_or_fail(proposal_id).await?;  // a 404 for another rota's
+proposal.accept(&home).await?;                                     // a 403 for its proposer
+# Ok(()) }
+```
+
+- **The package checks** the organization, that `by` is a member for every change, proposal, answer, rename and delete (`NotAMember`), that only the proposer withdraws, and `can_answer` for accepts and declines.
+- **Your application checks** that the signed-in user may act as `by`, such as a parent of that home, and starts each route from `member.rotas().find_or_fail(id)`.
+- **Members come from your models,** as `&model` or `Member::of(&model)`. A `Member`, `Swap` or `Pattern` read from a request's JSON names whoever the client wrote, so check who it names before passing it on.
+- **Sizes are yours to limit:** names, notes and `meta` are stored as given, and `between(from, until)` returns every span in the window, so keep the window a calendar's.
 
 ## History
 

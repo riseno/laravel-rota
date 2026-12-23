@@ -13,7 +13,8 @@ The first version, for Laravel Rust 0.4, on SQLite, PostgreSQL and MySQL. The [R
 - Proposals: `rota.propose(&member)` swaps days, a trade in one answer, or proposes a new pattern, a rota's first too. `accept`, `decline` and `withdraw`, with `HasRotas::can_answer` for who may answer; overlapping open proposals refused; `.id(uuid)` retries that make one proposal on any server; `.note(..)`; `proposals().open()`.
 - Expiry at a proposal's first handover, or sooner with `.expires_at(..)`, marked by `rota:expire` every minute across organizations, and by a late answer.
 - Straight changes for a rota one side runs (`rota.change(&by)`), each a proposal accepted as it's made, so every change of days has a proposal and the history points to it.
-- `member.rotas()` with `find_or_fail` (a `404` for non-members), `limit`, `find` and `paginate`; `rota.has_member`, `members()`, `rename`, `update_meta` and `delete`.
+- `member.rotas()` with `find_or_fail` (a `404` for non-members), `limit`, `find` and `paginate`; `rota.has_member`, `members()`, `rename`, `update_meta` and `delete(&by)`.
+- Who may: every change, proposal, answer, rename and delete is by a member (`NotAMember`), and members are those a rota was made with and its patterns name. A swap gives days and no say, so a grandparent given a weekend can't answer for the homes, and a pattern read from JSON keeps only the members it gives days to.
 - A plain history, one line per thing that happened (`rota.history()`, with `latest`, `limit` and `paginate`), and a `version` every change takes, for ETags.
 - Events carrying IDs alone: `RotaCreated`, `RotaUpdated`, `RotaDeleted`, `RotaChanged`, `ProposalMade` and `ProposalAnswered`.
 - Refusals as `laravel_rota::Error`, each with its status, a short message, a stable `code()` and a developer's `hint()`, rendered as JSON by the provider.

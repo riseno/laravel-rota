@@ -24,6 +24,7 @@ async fn a_new_name_or_meta_takes_the_next_version_and_a_line_of_history() {
                 .meta(json!({ "kids": [7] }))
                 .by(&park_road)
                 .members([&park_road, &jordans])
+                .members([&lead])
                 .await?;
 
             rota.rename(&jordans, "Maya and Leo").await?;
@@ -35,7 +36,7 @@ async fn a_new_name_or_meta_takes_the_next_version_and_a_line_of_history() {
                     && updated.organization_id == rota.organization_id
             });
 
-            // Whoever the application lets, a member or not...
+            // A member of another kind, such as a lead with no days...
             rota.update_meta(&lead, json!({ "kids": [7, 8] })).await?;
             assert_eq!(rota.meta, json!({ "kids": [7, 8] }), "replaced");
             assert_eq!(rota.version, 3);
@@ -79,7 +80,7 @@ async fn a_deleted_rota_takes_its_members_patterns_swaps_and_history_with_it() {
             let other = Rota::create().members([&a]).await?;
             let mut stale = rota.clone();
 
-            rota.clone().delete().await?;
+            rota.clone().delete(&a).await?;
 
             events.assert_dispatched_where::<RotaDeleted>(|deleted| {
                 deleted.rota_id == rota.id && deleted.organization_id == rota.organization_id
@@ -93,7 +94,7 @@ async fn a_deleted_rota_takes_its_members_patterns_swaps_and_history_with_it() {
             assert_eq!(other.history().get().await?.len(), 1, "another rota's stay");
 
             assert_eq!(
-                error(rota.delete().await),
+                error(rota.delete(&a).await),
                 Error::RotaNotFound { rota: stale.id }
             );
             assert_eq!(

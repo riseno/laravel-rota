@@ -57,18 +57,12 @@ async fn a_member_reads_its_rotas_and_a_route_finds_one_for_members_alone() {
             assert!(!custody.has_member(&nana).await?);
             assert!(custody.has_member(&Member::of(&park_road)).await?);
 
-            // A swap's member joins it...
-            car.change(&park_road)
-                .swap(date(2027, 1, 9), date(2027, 1, 9), &nana)
-                .await?;
-            assert_eq!(nana.rotas().find_or_fail(car.id).await?.version, 2);
-
             let page = park_road.rotas().paginate(1).await?;
             assert_eq!(page.items()[0].id, both[0].id);
             assert_eq!((page.total(), page.last_page()), (2, 2));
 
             let custody_id = custody.id;
-            custody.delete().await?;
+            custody.delete(&park_road).await?;
             assert_eq!(
                 error(jordans.rotas().find_or_fail(custody_id).await),
                 Error::RotaNotFound { rota: custody_id },

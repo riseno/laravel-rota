@@ -74,7 +74,11 @@ async fn row_level_security_keeps_each_organizations_rotas_apart() {
                     .await?;
                 let saturday = rota.at(instant("2027-01-09T12:00:00Z")).await?;
                 assert!(saturday.is_some_and(|span| span.member.is(&nana)));
-                assert_eq!(rota.members().await?.len(), 3);
+                assert_eq!(
+                    rota.members().await?.len(),
+                    2,
+                    "a swap gives days, not membership"
+                );
                 Ok::<_, laravel::Error>(())
             })
             .await?;
@@ -86,7 +90,7 @@ async fn row_level_security_keeps_each_organizations_rotas_apart() {
                 })
                 .await?;
 
-            assert_eq!(acme.execute(rows).await?, [1, 3, 1, 1, 1, 2]);
+            assert_eq!(acme.execute(rows).await?, [1, 2, 1, 1, 1, 2]);
             assert_eq!(
                 globex.execute(rows).await?,
                 [1, 1, 1, 0, 0, 1],
@@ -106,7 +110,7 @@ async fn row_level_security_keeps_each_organizations_rotas_apart() {
                 .iter()
                 .map(|table| export[*table].as_array().map_or(0, Vec::len))
                 .collect();
-            assert_eq!(exported, [1, 3, 1, 1, 1, 2]);
+            assert_eq!(exported, [1, 2, 1, 1, 1, 2]);
             let _disk = storage::fake("local")?;
             acme.purge().await?;
             assert_eq!(rls::bypass(rows).await?, [1, 1, 1, 0, 0, 1]);

@@ -10,7 +10,7 @@ use laravel::time::civil::Date;
 use crate::events::{ProposalMade, RotaChanged};
 use crate::models::history::{self, Action};
 use crate::models::proposal::Proposals;
-use crate::models::rota::{ATTEMPTS, add_members, bump, is_member, lock, set_pattern};
+use crate::models::rota::{ATTEMPTS, bump, is_member, lock, set_pattern};
 use crate::models::rows::SwapRow;
 use crate::schedule::Schedule;
 use crate::{Change, Error, HasRotas, Member, Pattern, Proposal, ProposalStatus, Rota, Swap};
@@ -70,7 +70,8 @@ impl PendingChange {
     }
 
     /// `from` to `until`, both included, go to `to`. Call it again for more days, such as the
-    /// weekend given back in a trade.
+    /// weekend given back in a trade. A swap gives days, not membership: `to` may be someone
+    /// outside the rota, such as a grandparent, who has the days and no say in its changes.
     ///
     /// ```no_run
     /// # use laravel::time::civil::date;
@@ -189,9 +190,7 @@ impl PendingChange {
             {
                 return Ok(None);
             }
-            if propose {
-                membership(rota.id, &by).await?;
-            }
+            membership(rota.id, &by).await?;
             let schedule = rota.schedule().await?;
             check(&rota, &schedule, &change)?;
             let now: Timestamp = laravel::now().into();
@@ -378,8 +377,6 @@ pub(crate) async fn apply(rota: &Rota, proposal: &Proposal) -> laravel::Result<i
                 })
                 .await?;
             }
-            let members: Vec<Member> = swaps.iter().map(|swap| swap.member.clone()).collect();
-            add_members(rota.id, &members).await?;
         }
         Change::Pattern { pattern } => set_pattern(rota.id, Some(proposal.id), pattern).await?,
     }

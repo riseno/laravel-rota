@@ -18,7 +18,7 @@ A model that has days in rotas, with an empty `impl`. Its key may be `i64`, `u64
 | Method | Returns |
 | --- | --- |
 | `rotas()` | [`Rotas`](#rotas): the rotas it's a member of, the oldest first |
-| `can_answer(&Proposal)` | `bool`, by default whether someone else proposed it. Override it to say who may accept or decline, such as a lead. Asked of members only |
+| `can_answer(&Proposal)` | `bool`, by default whether someone else proposed it, so with more than two members, any of the others. Override it to say who may accept or decline, such as a lead. Asked of members only |
 
 ### `Rotas`
 
@@ -41,7 +41,7 @@ Who has days: `member_type` (the morph name, such as `household`) and `member_id
 | `Member::new(member_type, member_id)` | The member, as a row names one |
 | `Member::of(&model)` | Any `#[model]` as a member |
 | `is(&model)` | `bool`: whether it's that model |
-| `model::<T>()` | `Option<T>`: the model, `None` for another kind of model or one that's gone. It reads the default connection's table, and only the model whose key is exactly `member_id` |
+| `model::<T>()` | `Option<T>`: the model, `None` for another kind of model or one that's gone. It reads the default connection's table past the model's own scopes, and only the model whose key is exactly `member_id`. laravel-organization's guard refuses it for a model that belongs to an organization: read that one with `T::scoped().find(..)` |
 
 ## `Rota`
 
@@ -51,7 +51,7 @@ Fields: `id: Uuid`, `name: Option<String>`, `time_zone: String` (IANA), `meta: V
 | --- | --- |
 | `Rota::create()` | [`PendingRota`](#pendingrota); await it for the `Rota` |
 | `Rota::find_in_organization(id)` | `Option<Rota>` in the current organization, whoever asks: for jobs and admin screens; a route uses `member.rotas().find_or_fail(id)` |
-| `members()` | `Vec<Member>`, in the order they joined |
+| `members()` | `Vec<Member>`, in the order they joined: those it was made with and those its patterns name. A swap's member isn't one by that |
 | `has_member(&M or &Member)` | `bool` |
 | `on(day)` | `Option<Member>`: who has the day after its handover, with the agreed swaps; `None` before the first pattern starts |
 | `at(instant)` | `Option<Span>`: who has it then, from the handover that gave it to them to the next; `None` before the first handover |
@@ -64,9 +64,9 @@ Fields: `id: Uuid`, `name: Option<String>`, `time_zone: String` (IANA), `meta: V
 | `history()` | [`History`](#history), oldest first |
 | `rename(&M, name)` | Renames it under its lock, as `by`: the next version, a history line (`Updated`) and `RotaUpdated`; reloads `self` |
 | `update_meta(&M, json)` | Replaces `meta` the same way, stored as given |
-| `delete()` | Deletes it and, through the foreign keys, its members, patterns, swaps, proposals and history; `RotaDeleted`. A second delete is `RotaNotFound` |
+| `delete(&M)` | Deletes it, as `by`, and through the foreign keys its members, patterns, swaps, proposals and history; `RotaDeleted`. A second delete is `RotaNotFound` |
 
-`by` in `change`, `rename` and `update_meta` is for the history: the package doesn't check that it's a member. `propose` needs a member.
+`by` in `change`, `propose`, `rename`, `update_meta` and `delete` must be a member, or it's `Error::NotAMember`, and it's kept in the history. A lead who runs a rota without days in it is named with `.members([&lead])` when it's made.
 
 ### `PendingRota`
 
@@ -76,14 +76,14 @@ Fields: `id: Uuid`, `name: Option<String>`, `time_zone: String` (IANA), `meta: V
 | `.time_zone(name)` | An IANA time zone, `UTC` by default; an unknown one is `Error::InvalidTimeZone` |
 | `.meta(json)` | The application's own details, stored as given |
 | `.by(&M)` | Its creator, kept on the row and in the history; not a member by that |
-| `.members([&a, &b])` | Members before any pattern gives them days, of one type per call |
+| `.members([&a, &b])` | Members before any pattern gives them days, of one type per call; a pattern's members join by themselves, and a swap's don't |
 | `.pattern(Pattern)` | Its first pattern, which may start in the past |
 
 Awaiting it makes the rota at version 1, with a history line (`Created`) and `RotaCreated`.
 
 ## `Pattern`
 
-A cycle of 1 to 28 days, each with its member, from an anchor, and the time of day each day's member takes over. It serializes as `{starts_on, anchor_on, members: [{member_type, member_id}], days: [0, 0, 1, ..], handover_at: "17:00:00", handover_on: {"monday": "08:30:00"}}` and reads back the same way, refusing a stray member index or weekday.
+A cycle of 1 to 28 days, each with its member, from an anchor, and the time of day each day's member takes over. It serializes as `{starts_on, anchor_on, members: [{member_type, member_id}], days: [0, 0, 1, ..], handover_at: "17:00:00", handover_on: {"monday": "08:30:00"}}` and reads back the same way, refusing a stray member index or weekday, and keeping only the members it gives days to, each once.
 
 | Template | The cycle |
 | --- | --- |
@@ -112,7 +112,7 @@ Each takes `&M`, `&Member` or `Member`. `weekly`, `every_other_weekend`, `fixed_
 
 ## `Swap` and `Span`
 
-`Swap { starts_on, ends_on, member }`: days that go to `member` in place of the pattern's, both included. `Swap::new(from, until, &M or &Member)`. It serializes as `{starts_on, ends_on, member}`. `starts_on` after `ends_on` is `Error::InvalidSwap`.
+`Swap { starts_on, ends_on, member }`: days that go to `member` in place of the pattern's, both included. It gives days and no say: its member isn't a member of the rota by that. `Swap::new(from, until, &M or &Member)`. It serializes as `{starts_on, ends_on, member}`. `starts_on` after `ends_on` is `Error::InvalidSwap`.
 
 `Span { member, starts_at, ends_at: Option<Timestamp> }`: a run of days one member has, from the handover that gives it to them to the next. `ends_at` is `None` only when nobody else ever has a day; a long single-member stretch is jumped to the next pattern or swap, so a span is exact however long.
 
@@ -128,7 +128,7 @@ What `rota.change(&by)` and `rota.propose(&by)` return: swaps or a new pattern, 
 | `.id(uuid)` | The client's ID, a new UUID for each change: a retry from the same member to the same rota, on any server, returns what the first try made, whatever it's become since; anyone else's, or another rota's, is `Error::IdTaken` |
 | `.expires_at(instant)` | A proposal's expiry, when it's sooner than the default: the handover of its first day, or a new pattern's own handover on its start |
 
-Refused with `EmptyChange` (neither or both), `InvalidSwap` (one that ends before it starts, or starts before the first pattern), `InvalidPattern`, `InPast` (a first day before today in the rota's time zone, or a proposal no one could answer before it expires), `NotAMember` (a proposer who isn't one), `Overlaps` (a proposal sharing a day with an open swap proposal, or a pattern while another is open) and `RotaNotFound`.
+Refused with `EmptyChange` (neither or both), `InvalidSwap` (one that ends before it starts, or starts before the first pattern), `InvalidPattern`, `InPast` (a first day before today in the rota's time zone, or a proposal no one could answer before it expires), `NotAMember` (a `by` who isn't one), `Overlaps` (a proposal sharing a day with an open swap proposal, or a pattern while another is open) and `RotaNotFound`.
 
 A straight change is stored as a proposal accepted as it's made: it applies the change, takes the next version, adds a history line (`Changed`) and dispatches `RotaChanged`. A proposal takes the next version, adds a line (`Proposed`) and dispatches `ProposalMade`. Open proposals don't hold a straight change up.
 
@@ -212,12 +212,12 @@ With the `organization` feature, `events::InRotaOrganization(event.organization_
 | --- | --- | --- | --- | --- |
 | `RotaNotFound { rota }` | 404 | `rota.not_found` | Rota not found | No such rota in the current organization, or, from `member.rotas()`, none the member is in |
 | `ProposalNotFound { proposal }` | 404 | `rota.proposal_not_found` | Proposal not found | No such proposal in the rota |
-| `NotAMember { rota, member }` | 403 | `rota.not_a_member` | Not a member of this rota | Proposing or answering by someone who isn't a member |
+| `NotAMember { rota, member }` | 403 | `rota.not_a_member` | Not a member of this rota | Proposing, answering, changing, renaming or deleting by someone who isn't a member |
 | `NotAllowed { action, proposal, member }` | 403 | `rota.not_allowed` | You may not accept (decline, withdraw) this proposal | `can_answer` says no, by default to the proposer; a withdrawal by anyone else |
 | `ProposalClosed { proposal, status }` | 409 | `rota.proposal_closed` | This proposal is accepted (declined, ..) | Answering one that was answered, withdrawn or expired |
 | `ProposalExpired { proposal }` | 409 | `rota.proposal_expired` | This proposal has expired | Answering one past `expires_at`, which it marks expired |
 | `Overlaps { proposal }` | 409 | `rota.overlaps` | These days are in another open proposal | A swap proposal sharing a day with an open one, or a pattern proposal while another is open |
-| `IdTaken { id }` | 409 | `rota.id_taken` | This ID is taken | A client's ID that's another member's, or another rota's |
+| `IdTaken { id }` | 409 | `rota.id_taken` | This ID is taken | A client's ID that's another member's, or another rota's, in any organization: make each a new random UUID |
 | `InvalidTimeZone { time_zone }` | 422 | `rota.invalid_time_zone` | Unknown time zone | A time zone that isn't IANA's |
 | `InvalidPattern { reason }` | 422 | `rota.invalid_pattern` | This pattern can't be used: .. | No start, or a cycle of 0 or more than 28 days |
 | `InvalidSwap { reason }` | 422 | `rota.invalid_swap` | This swap can't be made: .. | A swap that ends before it starts, or starts before the first pattern |

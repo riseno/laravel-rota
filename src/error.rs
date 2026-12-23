@@ -41,7 +41,7 @@ pub enum Error {
     #[status(404)]
     ProposalNotFound { proposal: Uuid },
 
-    /// Proposing or answering needs a member of the rota.
+    /// Proposing, answering, changing, renaming or deleting needs a member of the rota.
     #[error("Not a member of this rota")]
     #[status(403)]
     NotAMember { rota: Uuid, member: String },
@@ -162,7 +162,7 @@ impl Error {
                 format!("No proposal {proposal} is in this rota")
             }
             Self::NotAMember { rota, member } => format!(
-                "{member} isn't a member of rota {rota}: a member is anyone its patterns or swaps give days to"
+                "{member} isn't a member of rota {rota}: a member is one named when it was made or in a pattern, as a swap gives days and no say"
             ),
             Self::NotAllowed {
                 action,
