@@ -1,0 +1,156 @@
+use std::future::Future;
+
+use laravel::db::{self, col};
+use laravel::model::{Model, model};
+use laravel::str::Uuid;
+use laravel::time::Timestamp;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::Proposal;
+
+/// Who has days in a rota: a model's morph name, such as `household`, and its key as text, so any
+/// key type fits. A `u64` user 42 is `user` and `"42"`.
+///
+/// ```no_run
+/// # use laravel::model::model;
+/// # #[model] pub struct Household { pub id: laravel::str::Uuid }
+/// # impl laravel_rota::HasRotas for Household {}
+/// # async fn example(rota: laravel_rota::Rota, jordans: Household) -> laravel::Result<()> {
+/// if let Some(span) = rota.at(laravel::now()).await? {
+///     let with_jordans = span.member.is(&jordans);
+///     let home: Option<Household> = span.member.model().await?;
+/// }
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Member {
+    /// The model's morph name, such as `household`.
+    pub member_type: String,
+    /// The model's key, as text.
+    pub member_id: String,
+}
+
+impl Member {
+    /// The member with the morph name `member_type` and the key `member_id`, as a row names one.
+    ///
+    /// ```
+    /// let member = laravel_rota::Member::new("household", "7");
+    /// ```
+    pub fn new(member_type: impl Into<String>, member_id: impl Into<String>) -> Self {
+        Self {
+            member_type: member_type.into(),
+            member_id: member_id.into(),
+        }
+    }
+
+    /// `model` as a member.
+    pub fn of<M: Model>(model: &M) -> Self {
+        Self::new(M::META.morph, M::META.key.get(model).to_string())
+    }
+
+    /// Whether it's `model`.
+    pub fn is<M: Model>(&self, model: &M) -> bool {
+        *self == Self::of(model)
+    }
+
+    /// The model it is, when it's an `M`: `None` for another kind of model, or one that's gone.
+    ///
+    /// # Errors
+    ///
+    /// When the database can't be read.
+    pub async fn model<M: Model>(&self) -> laravel::Result<Option<M>> {
+        if self.member_type != M::META.morph {
+            return Ok(None);
+        }
+        // A UUID or a string reads as it is, and a number as JSON...
+        let Ok(key) = serde_json::from_value::<M::Key>(Value::String(self.member_id.clone()))
+            .or_else(|_| serde_json::from_str::<M::Key>(&self.member_id))
+        else {
+            return Ok(None);
+        };
+        // ponytail: the default connection's table, which is the model's unless it names another.
+        let found = db::table(M::META.table)
+            .filter(col(M::META.key.name()).eq(key))
+            .first::<M>()
+            .await?;
+        // ...and only the model whose key is `member_id` as written, whatever the database's
+        // collation matched.
+        Ok(found.filter(|model| self.is(model)))
+    }
+}
+
+impl<M: HasRotas> From<&M> for Member {
+    fn from(model: &M) -> Self {
+        Self::of(model)
+    }
+}
+
+impl From<&Member> for Member {
+    fn from(member: &Member) -> Self {
+        member.clone()
+    }
+}
+
+/// A model that has days in rotas, such as a household, a user on call or a car's driver, with
+/// any key: `i64`, `u64`, `Uuid` or `String`. Implement it with an empty `impl`:
+///
+/// ```no_run
+/// use laravel::model::model;
+/// use laravel_rota::HasRotas;
+///
+/// #[model]
+/// pub struct Household {
+///     pub id: laravel::str::Uuid,
+///     pub name: String,
+/// }
+///
+/// impl HasRotas for Household {}
+/// ```
+///
+/// Override [`can_answer`](Self::can_answer) to say who may accept or decline a proposal: by
+/// default, any member of its rota but the one who proposed it.
+pub trait HasRotas: Model {
+    /// Whether it may accept or decline `proposal`, a member of its rota. By default, when
+    /// someone else proposed it.
+    ///
+    /// ```no_run
+    /// use laravel::model::model;
+    /// use laravel_rota::{HasRotas, Proposal};
+    ///
+    /// #[model]
+    /// pub struct User {
+    ///     pub id: i64,
+    ///     pub lead: bool,
+    /// }
+    ///
+    /// impl HasRotas for User {
+    ///     async fn can_answer(&self, proposal: &Proposal) -> laravel::Result<bool> {
+    ///         Ok(self.lead && !proposal.is_by(self))
+    ///     }
+    /// }
+    /// ```
+    fn can_answer(
+        &self,
+        proposal: &Proposal,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        let other = !proposal.is_by(self);
+        async move { Ok(other) }
+    }
+}
+
+/// A row of `rota_members`: every member a rota's patterns and swaps have named.
+#[cfg_attr(
+    feature = "organization",
+    laravel_organization::belongs_to_organization
+)]
+#[model(table = "rota_members")]
+pub(crate) struct RotaMember {
+    pub id: i64,
+    #[default]
+    pub organization_id: i64,
+    pub rota_id: Uuid,
+    pub member_type: String,
+    pub member_id: String,
+    pub created_at: Timestamp,
+}
