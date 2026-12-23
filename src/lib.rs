@@ -12,6 +12,7 @@ pub use models::{
     Action, Change, HasRotas, HistoryEntry, Member, PendingChange, PendingRota, Proposal,
     ProposalStatus, Rota,
 };
+pub use models::{History, Rotas};
 pub use schedule::{MAX_DAYS, Pattern, Span, Swap};
 pub use service_provider::RotaServiceProvider;
 

@@ -95,3 +95,5 @@ in_organization!(
     PatternRow,
     SwapRow
 );
+
+in_organization!(crate::HistoryEntry);
