@@ -54,6 +54,7 @@ pub enum Error {
         action: &'static str,
         proposal: Uuid,
         member: String,
+        proposer: String,
     },
 
     /// The proposal was answered already, or withdrawn.
@@ -64,7 +65,8 @@ pub enum Error {
         status: ProposalStatus,
     },
 
-    /// The proposal wasn't answered before it was due to start.
+    /// The proposal wasn't answered before it was due to start. Nothing changed: `rota:expire`
+    /// marks it expired.
     #[error("This proposal has expired")]
     #[status(409)]
     ProposalExpired { proposal: Uuid },
@@ -74,7 +76,8 @@ pub enum Error {
     #[status(409)]
     Overlaps { proposal: Uuid },
 
-    /// A client's ID names a proposal someone else made, or another rota's. Nothing changed.
+    /// A client's ID names a rota or a proposal someone else made, or another rota's proposal.
+    /// Nothing changed.
     #[error("This ID is taken")]
     #[status(409)]
     IdTaken { id: Uuid },
@@ -84,15 +87,15 @@ pub enum Error {
     #[status(422)]
     InvalidTimeZone { time_zone: String },
 
-    /// The pattern can't be saved.
+    /// The pattern can't be saved: `reason` says why, and `next` what to do instead.
     #[error("This pattern can't be used: {reason}")]
     #[status(422)]
-    InvalidPattern { reason: String },
+    InvalidPattern { reason: String, next: String },
 
-    /// The swap can't be made.
+    /// The swap can't be made: `reason` says why, and `next` what to do instead.
     #[error("This swap can't be made: {reason}")]
     #[status(422)]
-    InvalidSwap { reason: String },
+    InvalidSwap { reason: String, next: String },
 
     /// A change is swaps or a new pattern: it had neither, or both.
     #[error("A change needs days to swap or a new pattern")]
@@ -168,9 +171,18 @@ impl Error {
                 action,
                 proposal,
                 member,
-            } => format!(
-                "{member} may not {action} proposal {proposal}: only its proposer may withdraw it, and only another member may accept or decline it, unless HasRotas::can_answer says otherwise"
-            ),
+                proposer,
+            } => match *action {
+                "withdraw" => format!(
+                    "{member} may not withdraw proposal {proposal}: only its proposer, {proposer}, may, and another member answers it with .accept(&member) or .decline(&member)"
+                ),
+                _ if member == proposer => format!(
+                    "{member} proposed {proposal}, so may not {action} it: another member answers it, and {member} may take it back with .withdraw(&member)"
+                ),
+                _ => format!(
+                    "HasRotas::can_answer says {member} may not {action} proposal {proposal}: a member it allows answers it"
+                ),
+            },
             Self::ProposalClosed { proposal, status } => format!(
                 "Proposal {proposal} is {status}, so it can't be answered again: propose the change again if it's still wanted"
             ),
@@ -181,16 +193,20 @@ impl Error {
                 "Open proposal {proposal} has some of these days, or is another new pattern: accept, decline or withdraw it first"
             ),
             Self::IdTaken { id } => format!(
-                "The ID {id} is taken by another proposal: a client makes a new UUID for each one, and sends the same one only to retry it"
+                "The ID {id} is taken by another rota or proposal: a client makes a new random UUID for each one, and sends the same one only to retry it"
             ),
             Self::InvalidTimeZone { time_zone } => format!(
                 "`{time_zone}` isn't an IANA time zone: use a name such as Europe/London or America/New_York"
             ),
-            Self::InvalidPattern { reason } => format!("The pattern can't be used: {reason}"),
-            Self::InvalidSwap { reason } => format!("The swap can't be made: {reason}"),
+            Self::InvalidPattern { reason, next } => {
+                format!("The pattern can't be used, as {reason}: {next}")
+            }
+            Self::InvalidSwap { reason, next } => {
+                format!("The swap can't be made, as {reason}: {next}")
+            }
             Self::EmptyChange => "A change is days to swap, .swap(from, until, &member), or a new pattern, .pattern(Pattern::..), not neither or both".to_owned(),
             Self::InPast { day } => format!(
-                "The change starts on {day}, before today in the rota's time zone: past days keep what they had, so start it today or later"
+                "The change starts on {day}, before today in the rota's time zone, or too soon to answer before its first handover: past days keep what they had, so start it later. A pattern keeps a cycle that began before with .anchored_on(day), and only the one a rota is made with, Rota::create().pattern(..), may start in the past"
             ),
         }
     }

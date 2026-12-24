@@ -127,6 +127,21 @@ impl History {
         query.get().await
     }
 
+    /// The first line, the oldest, or with [`latest`](Self::latest) the newest: `None` for none.
+    ///
+    /// ```no_run
+    /// # async fn example(rota: laravel_rota::Rota) -> laravel::Result<()> {
+    /// let last = rota.history().latest().first().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get)'s.
+    pub async fn first(self) -> laravel::Result<Option<HistoryEntry>> {
+        Ok(self.limit(1).get().await?.pop())
+    }
+
     /// A page of `per_page` lines, from the request's `page` parameter.
     ///
     /// # Errors

@@ -41,10 +41,7 @@ async fn history(rota: &Rota) -> laravel::Result<Vec<(Action, Option<Member>, i6
 }
 
 async fn version(rota: &Rota) -> laravel::Result<i64> {
-    Ok(Rota::find_in_organization(rota.id)
-        .await?
-        .expect("found")
-        .version)
+    Ok(rota.fresh().await?.expect("found").version)
 }
 
 #[tokio::test]
@@ -78,7 +75,10 @@ async fn an_accepted_proposal_changes_the_rota_as_a_straight_change_does() {
                     .is_some_and(|member| member.is(&park_road)),
                 "nothing changes until it's accepted"
             );
+            assert_eq!(rota.version, 1, "the rota in hand is as it was read");
             assert_eq!(version(&rota).await?, 2);
+            let waiting = rota.proposals().open().first().await?;
+            assert_eq!(waiting.map(|waiting| waiting.id), Some(proposal.id));
             events.assert_dispatched_where::<ProposalMade>(|made| {
                 made.proposal_id == proposal.id
                     && made.rota_id == rota.id
@@ -115,6 +115,9 @@ async fn an_accepted_proposal_changes_the_rota_as_a_straight_change_does() {
                     (Action::Accepted, Some(Member::of(&jordans)), 3),
                 ]
             );
+            let last = rota.history().latest().first().await?.expect("a line");
+            assert_eq!((last.action, last.version), (Action::Accepted, 3));
+            assert!(rota.proposals().open().first().await?.is_none());
             Ok(())
         })
         .await
@@ -201,27 +204,19 @@ async fn another_member_answers_and_only_the_proposer_withdraws() {
                 .swap(date(2027, 1, 16), date(2027, 1, 17), &jordans)
                 .await?;
 
-            assert!(matches!(
-                error(proposal.accept(&park_road).await),
-                Error::NotAllowed {
-                    action: "accept",
-                    ..
-                }
-            ));
-            assert!(matches!(
-                error(proposal.decline(&park_road).await),
-                Error::NotAllowed {
-                    action: "decline",
-                    ..
-                }
-            ));
-            assert!(matches!(
-                error(proposal.withdraw(&jordans).await),
-                Error::NotAllowed {
-                    action: "withdraw",
-                    ..
-                }
-            ));
+            // Each refusal's hint says what to do instead...
+            for (refused, action, next) in [
+                (proposal.accept(&park_road).await, "accept", "take it back with .withdraw"),
+                (proposal.decline(&park_road).await, "decline", "take it back with .withdraw"),
+                (proposal.withdraw(&jordans).await, "withdraw", "answers it with .accept"),
+            ] {
+                let refused = error(refused);
+                assert!(
+                    matches!(refused, Error::NotAllowed { action: refusal, .. } if refusal == action),
+                    "{refused:?}"
+                );
+                assert!(refused.hint().contains(next), "{}", refused.hint());
+            }
             assert_eq!(
                 error(proposal.accept(&nana).await),
                 Error::NotAMember {
@@ -315,10 +310,13 @@ async fn can_answer_says_who_may_accept_or_decline() {
                 .swap(date(2027, 1, 6), date(2027, 1, 6), &kim)
                 .await?;
 
-            assert!(matches!(
-                error(proposal.accept(&kim).await),
-                Error::NotAllowed { .. }
-            ));
+            let refused = error(proposal.accept(&kim).await);
+            assert!(matches!(refused, Error::NotAllowed { .. }));
+            assert!(
+                refused.hint().starts_with("HasRotas::can_answer says"),
+                "{}",
+                refused.hint()
+            );
             let accepted = proposal.accept(&lead).await?;
             assert_eq!(accepted.answerer(), Some(Member::of(&lead)));
             assert!(

@@ -415,3 +415,36 @@ async fn retries_of_one_id_on_two_servers_at_once_make_one_proposal() {
         .await
         .unwrap();
 }
+
+/// Retries of one rota's create, with its ID, on two servers at once: one rota, made once.
+#[tokio::test]
+async fn retries_of_one_create_on_two_servers_at_once_make_one_rota() {
+    let cluster = cluster(2).await;
+    let (a, b) = cluster
+        .on(0, async || Ok((household("A").await, household("B").await)))
+        .await
+        .unwrap();
+    let id = laravel::str::uuid7();
+
+    let results = cluster
+        .race(6, |_| {
+            let (a, b) = (a.clone(), b.clone());
+            Box::pin(async move { Rota::create().id(id).by(&a).members([&a, &b]).await })
+        })
+        .await;
+    for result in results {
+        assert_eq!(result.expect("a retry").id, id);
+    }
+
+    cluster
+        .on(1, async || {
+            let rotas = a.rotas().get().await?;
+            assert_eq!(rotas.iter().map(|rota| rota.id).collect::<Vec<_>>(), [id]);
+            let (rota, actions) = now(&rotas[0]).await?;
+            assert_eq!((rota.version, actions), (1, vec![Action::Created]));
+            assert_eq!(rota.members().await?, [Member::of(&a), Member::of(&b)]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

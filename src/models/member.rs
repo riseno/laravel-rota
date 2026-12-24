@@ -1,6 +1,6 @@
 use std::future::Future;
 
-use laravel::db::{self, col};
+use laravel::db;
 use laravel::model::{Model, model};
 use laravel::pagination::Paginator;
 use laravel::str::Uuid;
@@ -21,7 +21,7 @@ use crate::{Error, Proposal, Rota};
 /// # async fn example(rota: laravel_rota::Rota, jordans: Household) -> laravel::Result<()> {
 /// if let Some(span) = rota.at(laravel::now()).await? {
 ///     let with_jordans = span.member.is(&jordans);
-///     let home: Option<Household> = span.member.model().await?;
+///     let home: Option<Household> = span.member.find_in(Household::query()).await?;
 /// }
 /// # Ok(()) }
 /// ```
@@ -56,16 +56,26 @@ impl Member {
         *self == Self::of(model)
     }
 
-    /// The model it is, when it's an `M`: `None` for another kind of model, or one that's gone.
-    /// It reads the model's table on the default connection, past the model's own scopes, so a
-    /// model that belongs to a laravel-organization organization is refused by its guard: read
-    /// that one through its scope, as `Household::scoped().find(..)` with `member_id`.
+    /// The model it is, read with `query`, the one the application reads that model with:
+    /// `Household::scoped()` for a model that belongs to a laravel-organization organization,
+    /// which finds it in the current organization alone and fails closed outside one, or
+    /// `User::query()` for one that doesn't. `None` for another kind of model, or one that's
+    /// gone or out of the query's reach.
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] pub struct User { pub id: u64 }
+    /// # async fn example(member: laravel_rota::Member) -> laravel::Result<()> {
+    /// let user: Option<User> = member.find_in(User::query()).await?;
+    /// # Ok(()) }
+    /// ```
     ///
     /// # Errors
     ///
-    /// When the database can't be read, and laravel-organization's `UnscopedQuery` for a model
-    /// that belongs to an organization.
-    pub async fn model<M: Model>(&self) -> laravel::Result<Option<M>> {
+    /// The query's: laravel-organization's `UnscopedQuery` for a model that belongs to an
+    /// organization read with its unscoped `query()`, `NoCurrentOrganization` for its `scoped()`
+    /// outside one, and the database's.
+    pub async fn find_in<M: Model>(&self, query: db::Builder<M>) -> laravel::Result<Option<M>> {
         if self.member_type != M::META.morph {
             return Ok(None);
         }
@@ -75,11 +85,7 @@ impl Member {
         else {
             return Ok(None);
         };
-        // ponytail: the default connection's table, which is the model's unless it names another.
-        let found = db::table(M::META.table)
-            .filter(col(M::META.key.name()).eq(key))
-            .first::<M>()
-            .await?;
+        let found = query.find(key).await?;
         // ...and only the model whose key is `member_id` as written, whatever the database's
         // collation matched.
         Ok(found.filter(|model| self.is(model)))
@@ -196,6 +202,21 @@ impl Rotas {
             query = query.limit(limit);
         }
         Ok(query.get().await?.into_iter().map(Rota::from).collect())
+    }
+
+    /// The first of them, the oldest: `None` for none.
+    ///
+    /// ```no_run
+    /// # async fn example(home: impl laravel_rota::HasRotas) -> laravel::Result<()> {
+    /// let rota = home.rotas().first().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get)'s.
+    pub async fn first(self) -> laravel::Result<Option<Rota>> {
+        Ok(self.limit(1).get().await?.pop())
     }
 
     /// The rota `id`, while the member is in it.

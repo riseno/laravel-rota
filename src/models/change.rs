@@ -349,13 +349,20 @@ pub(crate) fn check(rota: &Rota, schedule: &Schedule, change: &Change) -> larave
             .iter()
             .find(|swap| first.is_none_or(|first| swap.starts_on < first))
         {
-            return Err(Error::InvalidSwap {
-                reason: format!(
-                    "{} is before the rota's first pattern starts",
-                    swap.starts_on
+            let (reason, next) = match first {
+                Some(first) => (
+                    format!(
+                        "{} is before the rota's first pattern starts, on {first}",
+                        swap.starts_on
+                    ),
+                    format!("start it on or after {first}"),
                 ),
-            }
-            .into());
+                None => (
+                    "the rota has no pattern yet".to_owned(),
+                    "give it one with .pattern(..) first, then swap days from its start".to_owned(),
+                ),
+            };
+            return Err(Error::InvalidSwap { reason, next }.into());
         }
     }
     Ok(())

@@ -50,6 +50,7 @@ impl Swap {
                     "it starts on {} after it ends, on {}",
                     self.starts_on, self.ends_on
                 ),
+                next: "give .swap(from, until, &member) its first day, then its last".to_owned(),
             });
         }
         Ok(())

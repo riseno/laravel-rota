@@ -10,11 +10,25 @@ use std::sync::Mutex;
 
 use common::{application, cluster, cluster_with, error, household, instant, organization, rows};
 use laravel::event::{Event, listener};
+use laravel::model::create;
 use laravel::storage;
 use laravel::time::civil::date;
 use laravel_organization::Organization;
 use laravel_rota::events::{InRotaOrganization, RotaChanged};
 use laravel_rota::prelude::*;
+
+/// A home that belongs to an organization, as Housebell's households do.
+#[laravel_organization::belongs_to_organization]
+#[laravel::model::model]
+pub struct Home {
+    pub id: i64,
+    pub organization_id: i64,
+    pub name: String,
+    pub created_at: laravel::time::Timestamp,
+    pub updated_at: laravel::time::Timestamp,
+}
+
+impl HasRotas for Home {}
 
 /// Week on, week off from Monday 4 January 2027, `a` first.
 fn fortnightly(a: &impl HasRotas, b: &impl HasRotas) -> Pattern {
@@ -105,6 +119,12 @@ async fn another_organizations_rota_is_out_of_reach() {
                         missing
                     );
                     assert_eq!(error(rota.clone().delete(&a).await), missing);
+                    assert_eq!(
+                        error(Rota::create().id(rota.id).await),
+                        Error::IdTaken { id: rota.id },
+                        "its ID, even with no creator"
+                    );
+                    assert_eq!(rota.fresh().await?, None);
                     Ok(())
                 })
                 .await
@@ -309,5 +329,70 @@ async fn a_queued_listener_runs_in_its_rotas_organization_wherever_it_was_dispat
     assert_eq!(
         *FOUND.lock().unwrap(),
         [(Some(cluster.organization.id), Some(2))]
+    );
+}
+
+/// A member that belongs to an organization is read through its scope: in its own organization
+/// alone, and outside one, not at all.
+#[tokio::test]
+async fn a_scoped_member_is_found_in_its_own_organization_alone() {
+    use laravel_organization::BelongsToTenant;
+
+    let cluster = cluster(1).await;
+    let park_road = cluster
+        .on(0, async || {
+            let park_road = create!(Home { name: "Park Road" }).await?;
+            let jordans = create!(Home { name: "Jordan's" }).await?;
+            let rota = Rota::create()
+                .pattern(fortnightly(&park_road, &jordans))
+                .await?;
+
+            let span = rota.at(instant(common::NOW)).await?.expect("someone");
+            let home = span.member.find_in(Home::scoped()).await?;
+            assert_eq!(home.map(|home| home.name).as_deref(), Some("Park Road"));
+            // Its unscoped query is the guard's to refuse...
+            let unscoped = span
+                .member
+                .find_in(Home::query())
+                .await
+                .expect_err("refused");
+            assert!(
+                matches!(
+                    unscoped.downcast_ref(),
+                    Some(laravel_organization::Error::UnscopedQuery { .. })
+                ),
+                "{unscoped}"
+            );
+            Ok(park_road)
+        })
+        .await
+        .unwrap();
+
+    let globex = cluster
+        .app()
+        .scope(async || organization("Globex").await)
+        .await;
+    let elsewhere = cluster
+        .app()
+        .scope(async || {
+            globex
+                .execute(async || Member::of(&park_road).find_in(Home::scoped()).await)
+                .await
+        })
+        .await
+        .unwrap();
+    assert!(elsewhere.is_none(), "another organization's");
+
+    let outside = cluster
+        .app()
+        .scope(async || Member::of(&park_road).find_in(Home::scoped()).await)
+        .await
+        .expect_err("no organization");
+    assert!(
+        matches!(
+            outside.downcast_ref(),
+            Some(laravel_organization::Error::NoCurrentOrganization)
+        ),
+        "{outside}"
     );
 }

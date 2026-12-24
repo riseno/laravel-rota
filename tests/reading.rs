@@ -38,6 +38,8 @@ async fn a_member_reads_its_rotas_and_a_route_finds_one_for_members_alone() {
             both.sort_by_key(|rota| rota.id);
             assert_eq!(park_road.rotas().get().await?, both);
             assert_eq!(park_road.rotas().limit(1).get().await?, both[..1]);
+            assert_eq!(park_road.rotas().first().await?.as_ref(), both.first());
+            assert_eq!(nana.rotas().first().await?, None);
             assert_eq!(jordans.rotas().get().await?, std::slice::from_ref(&custody));
             assert_eq!(
                 alex.rotas().get().await?,
@@ -61,8 +63,10 @@ async fn a_member_reads_its_rotas_and_a_route_finds_one_for_members_alone() {
             assert_eq!(page.items()[0].id, both[0].id);
             assert_eq!((page.total(), page.last_page()), (2, 2));
 
-            let custody_id = custody.id;
+            let (custody_id, held) = (custody.id, custody.clone());
+            assert_eq!(held.fresh().await?, Some(custody.clone()));
             custody.delete(&park_road).await?;
+            assert_eq!(held.fresh().await?, None, "gone");
             assert_eq!(
                 error(jordans.rotas().find_or_fail(custody_id).await),
                 Error::RotaNotFound { rota: custody_id },

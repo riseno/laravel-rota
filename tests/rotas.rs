@@ -55,7 +55,7 @@ async fn a_rota_from_a_template_says_who_has_each_day_and_hour() {
             assert!(weekend.member.is(&jordans));
             assert_eq!(weekend.starts_at, instant("2027-01-08T17:00:00Z"));
             assert_eq!(weekend.ends_at, Some(instant("2027-01-11T08:30:00Z")));
-            let home: Option<common::Household> = weekend.member.model().await?;
+            let home = weekend.member.find_in(common::Household::query()).await?;
             assert_eq!(home.map(|home| home.name).as_deref(), Some("Jordan's"));
 
             let fortnight = rota
@@ -100,14 +100,17 @@ async fn members_may_be_any_model_with_any_key() {
             assert_eq!(who[0], Member::new("user", sam.id.to_string()));
             assert_eq!(
                 who[2]
-                    .model::<common::Driver>()
+                    .find_in(common::Driver::query())
                     .await?
                     .map(|alex| alex.email)
                     .as_deref(),
                 Some("alex@example.com")
             );
             assert_eq!(
-                who[2].model::<common::User>().await?.map(|user| user.id),
+                who[2]
+                    .find_in(common::User::query())
+                    .await?
+                    .map(|user| user.id),
                 None,
                 "another kind of model"
             );
@@ -165,14 +168,17 @@ async fn a_rota_needs_a_time_zone_the_database_knows_and_a_pattern_that_can_be_u
                     time_zone: "Europe/Atlantis".to_owned()
                 }
             );
-            assert!(matches!(
-                error(
-                    Rota::create()
-                        .pattern(Pattern::week_on_week_off(&a, &b))
-                        .await
-                ),
-                Error::InvalidPattern { .. }
-            ));
+            let unstarted = error(
+                Rota::create()
+                    .pattern(Pattern::week_on_week_off(&a, &b))
+                    .await,
+            );
+            assert!(matches!(unstarted, Error::InvalidPattern { .. }));
+            assert!(
+                unstarted
+                    .hint()
+                    .ends_with("say when it starts with .starting(date)")
+            );
             assert!(matches!(
                 error(
                     Rota::create()
@@ -261,7 +267,7 @@ async fn a_new_pattern_takes_over_from_its_start_and_the_days_before_keep_theirs
 
             // A pattern from an earlier day replaces the one that starts after it...
             let sooner =
-                Pattern::fixed_weekday(Weekday::Wednesday, &b, &a).starting(date(2027, 2, 1));
+                Pattern::fixed_weekday(&a, Weekday::Wednesday, &b).starting(date(2027, 2, 1));
             rota.change(&a).pattern(sooner).await?;
 
             assert!(
@@ -314,27 +320,30 @@ async fn a_change_starts_today_or_later_on_days_the_rota_has() {
                 .swap(date(2027, 1, 4), date(2027, 1, 4), &b)
                 .await?;
             assert_eq!(error(rota.change(&a).await), Error::EmptyChange);
-            assert!(matches!(
-                error(
-                    rota.change(&a)
-                        .swap(date(2027, 1, 9), date(2027, 1, 8), &b)
-                        .await
-                ),
-                Error::InvalidSwap { .. }
-            ));
-
+            // Each swap refused, with what to do instead in its hint...
             let unstarted = Rota::create()
                 .pattern(Pattern::week_on_week_off(&a, &b).starting(date(2027, 2, 1)))
                 .await?;
-            assert!(matches!(
-                error(
-                    unstarted
-                        .change(&a)
-                        .swap(date(2027, 1, 20), date(2027, 1, 21), &b)
-                        .await
+            let unpatterned = Rota::create().members([&a, &b]).await?;
+            let swap = |rota: &Rota, from, until| rota.change(&a).swap(from, until, &b);
+            for (refused, next) in [
+                (
+                    swap(&rota, date(2027, 1, 9), date(2027, 1, 8)).await,
+                    "give .swap(from, until, &member) its first day, then its last",
                 ),
-                Error::InvalidSwap { .. }
-            ));
+                (
+                    swap(&unstarted, date(2027, 1, 20), date(2027, 1, 21)).await,
+                    "start it on or after 2027-02-01",
+                ),
+                (
+                    swap(&unpatterned, date(2027, 1, 20), date(2027, 1, 21)).await,
+                    "give it one with .pattern(..) first",
+                ),
+            ] {
+                let refused = error(refused);
+                assert!(matches!(refused, Error::InvalidSwap { .. }));
+                assert!(refused.hint().contains(next), "{}", refused.hint());
+            }
             Ok(())
         })
         .await
@@ -363,6 +372,36 @@ async fn handovers_keep_their_wall_clock_time_across_a_clock_change() {
                 .expect("someone");
             assert_eq!(sunday.starts_at, instant("2027-03-14T07:30:00Z"));
             assert_eq!(sunday.ends_at, Some(instant("2027-03-15T06:30:00Z")));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// A create sent again with its ID, as a phone retries one, returns the rota the first try made.
+#[tokio::test]
+async fn a_retried_create_returns_the_rota_its_id_made() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let (park_road, jordans) = (household("Park Road").await, household("Jordan's").await);
+            let id = laravel::str::uuid7();
+            let create = || {
+                Rota::create()
+                    .id(id)
+                    .by(&park_road)
+                    .members([&park_road, &jordans])
+            };
+            let mut rota = create().await?;
+            assert_eq!(rota.id, id);
+            rota.rename(&park_road, "Maya and Leo").await?;
+
+            assert_eq!(create().await?, rota, "whatever it's become since");
+            assert_eq!(park_road.rotas().get().await?.len(), 1);
+            assert_eq!(rota.history().get().await?.len(), 2, "made once");
+            for theirs in [Rota::create().id(id).by(&jordans), Rota::create().id(id)] {
+                assert_eq!(error(theirs.await), Error::IdTaken { id });
+            }
             Ok(())
         })
         .await

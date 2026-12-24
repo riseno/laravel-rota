@@ -4,9 +4,9 @@
 mod common;
 
 use common::{Cluster, cluster, error, household, instant};
-use laravel::event;
 use laravel::testing::prelude::*;
 use laravel::time::civil::{Weekday, date, time};
+use laravel::{db, event};
 use laravel_rota::Action;
 use laravel_rota::events::ProposalAnswered;
 use laravel_rota::prelude::*;
@@ -202,42 +202,73 @@ async fn rota_expire_marks_the_unanswered_ones_expired_in_every_organization() {
         .assert_error_output_contains("Proposals expired: 1.");
 }
 
+/// A late answer is refused and changes nothing, so it's the same whether the caller's
+/// transaction commits or rolls back with the refusal, as a request's does under
+/// laravel-organization's `row_level_security()`: `rota:expire` records the expiry.
 #[tokio::test]
-async fn an_answer_that_comes_too_late_marks_it_expired_and_is_refused() {
+async fn an_answer_that_comes_too_late_is_refused_and_rota_expire_records_it() {
     let cluster = cluster(1).await;
+    let (park_road, jordans) = cluster
+        .on(0, async || {
+            Ok((household("Park Road").await, household("Jordan's").await))
+        })
+        .await
+        .unwrap();
+    let (rota, late, in_a_transaction) = cluster
+        .on(0, async || {
+            let rota = custody(&park_road, &jordans).await?;
+            let propose = |from, until| rota.propose(&park_road).swap(from, until, &jordans);
+            let late = propose(date(2027, 1, 16), date(2027, 1, 17)).await?;
+            let in_a_transaction = propose(date(2027, 1, 23), date(2027, 1, 24))
+                .expires_at(instant("2027-01-16T17:00:00Z"))
+                .await?;
+            Ok((rota, late, in_a_transaction))
+        })
+        .await
+        .unwrap();
+
+    cluster.travel_to("2027-01-16T17:00:00Z");
+    let events = cluster.app().scope(async || event::fake()).await;
     cluster
         .on(0, async || {
-            let events = event::fake();
-            let (park_road, jordans) = (household("Park Road").await, household("Jordan's").await);
-            let rota = custody(&park_road, &jordans).await?;
-            let proposal = rota
-                .propose(&park_road)
-                .swap(date(2027, 1, 16), date(2027, 1, 17), &jordans)
-                .await?;
+            assert!(!late.is_open());
+            assert!(rota.proposals().open().get().await?.is_empty());
+            let expired = |proposal: &Proposal| Error::ProposalExpired {
+                proposal: proposal.id,
+            };
+            assert_eq!(error(late.accept(&jordans).await), expired(&late));
+            let refused = db::transaction(async |_| in_a_transaction.decline(&jordans).await).await;
+            assert_eq!(error(refused), expired(&in_a_transaction));
+            assert_eq!(error(late.withdraw(&park_road).await), expired(&late));
 
-            cluster.travel_to("2027-01-16T17:00:00Z");
-            assert!(!proposal.is_open());
-            assert_eq!(rota.proposals().open().get().await?.len(), 0);
-            assert_eq!(
-                error(proposal.accept(&jordans).await),
-                Error::ProposalExpired {
-                    proposal: proposal.id
-                }
-            );
+            // Neither changed a thing: each is open in its row, and the version is as it was...
+            for proposal in [&late, &in_a_transaction] {
+                let stored = rota.proposals().find_or_fail(proposal.id).await?;
+                assert_eq!(stored.status, ProposalStatus::Open);
+            }
+            let proposed = (Action::Proposed, Some(Member::of(&park_road)), 3);
+            assert_eq!(last_entry(&rota).await?, proposed);
+            events.assert_not_dispatched::<ProposalAnswered>();
+            Ok(())
+        })
+        .await
+        .unwrap();
 
+    // ...until the command marks both, as it does every minute
+    cluster
+        .app()
+        .command("rota:expire")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Proposals expired: 2.");
+    cluster
+        .on(0, async || {
+            assert_eq!(last_entry(&rota).await?, (Action::Expired, None, 5));
+            events.assert_dispatched_times::<ProposalAnswered>(2);
             assert_eq!(
-                rota.proposals().find_or_fail(proposal.id).await?.status,
-                ProposalStatus::Expired,
-                "as rota:expire would have"
-            );
-            assert_eq!(last_entry(&rota).await?, (Action::Expired, None, 3));
-            events.assert_dispatched_where::<ProposalAnswered>(|answered| {
-                answered.proposal_id == proposal.id && answered.status == ProposalStatus::Expired
-            });
-            assert_eq!(
-                error(proposal.withdraw(&park_road).await),
+                error(late.withdraw(&park_road).await),
                 Error::ProposalClosed {
-                    proposal: proposal.id,
+                    proposal: late.id,
                     status: ProposalStatus::Expired
                 }
             );

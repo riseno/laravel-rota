@@ -31,6 +31,7 @@ fn refusals() -> Vec<(Error, u16, &'static str)> {
                 action: "withdraw",
                 proposal: id,
                 member,
+                proposer: "household 0194".to_owned(),
             },
             403,
             "rota.not_allowed",
@@ -60,6 +61,7 @@ fn refusals() -> Vec<(Error, u16, &'static str)> {
         (
             Error::InvalidPattern {
                 reason: "it has no start".to_owned(),
+                next: "say when it starts with .starting(date)".to_owned(),
             },
             422,
             "rota.invalid_pattern",
@@ -67,6 +69,7 @@ fn refusals() -> Vec<(Error, u16, &'static str)> {
         (
             Error::InvalidSwap {
                 reason: "it ends before it starts".to_owned(),
+                next: "give .swap(from, until, &member) its first day, then its last".to_owned(),
             },
             422,
             "rota.invalid_swap",

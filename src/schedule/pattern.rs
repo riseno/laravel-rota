@@ -145,20 +145,25 @@ impl Pattern {
         Self::new(days, true)
     }
 
-    /// `member` has every `weekday`, and `others` has the other days.
+    /// `member` has every `weekday`, and `home`, first as in
+    /// [`every_other_weekend`](Self::every_other_weekend), has the rest.
     ///
     /// ```
-    /// # use laravel::time::civil::Weekday;
+    /// # use laravel::time::civil::{Weekday, date};
     /// # use laravel_rota::{Member, Pattern};
-    /// # let (home, jordans) = (Member::new("household", "1"), Member::new("household", "2"));
-    /// let pattern = Pattern::fixed_weekday(Weekday::Wednesday, &jordans, &home);
+    /// # let (park_road, jordans) = (Member::new("household", "1"), Member::new("household", "2"));
+    /// let pattern =
+    ///     Pattern::fixed_weekday(&park_road, Weekday::Wednesday, &jordans).starting(date(2027, 1, 4));
+    ///
+    /// assert_eq!(pattern.member_on(date(2027, 1, 6)), Some(&jordans));    // a Wednesday
+    /// assert_eq!(pattern.member_on(date(2027, 1, 7)), Some(&park_road));
     /// ```
     pub fn fixed_weekday(
+        home: impl Into<Member>,
         weekday: Weekday,
         member: impl Into<Member>,
-        others: impl Into<Member>,
     ) -> Self {
-        let mut days = vec![others.into(); 7];
+        let mut days = vec![home.into(); 7];
         days[weekday.to_monday_zero_offset() as usize] = member.into();
         Self::new(days, true)
     }
@@ -293,10 +298,12 @@ impl Pattern {
         if self.days.is_empty() || self.days.len() > MAX_DAYS {
             return Err(Error::InvalidPattern {
                 reason: format!("a cycle has 1 to {MAX_DAYS} days, not {}", self.days.len()),
+                next: format!("give it a member for each of 1 to {MAX_DAYS} days"),
             });
         }
         self.starts_on.ok_or_else(|| Error::InvalidPattern {
-            reason: "it needs a start: .starting(date)".to_owned(),
+            reason: "it has no start".to_owned(),
+            next: "say when it starts with .starting(date)".to_owned(),
         })
     }
 }
@@ -403,7 +410,7 @@ mod tests {
             ),
             (Pattern::two_two_three(&a, &b), "aabbaaabbaabbbaabbaaa"),
             (
-                Pattern::fixed_weekday(Weekday::Wednesday, &b, &a),
+                Pattern::fixed_weekday(&a, Weekday::Wednesday, &b),
                 "aabaaaaaabaaaaaabaaaa",
             ),
             (
@@ -433,7 +440,7 @@ mod tests {
             "that week's weekend is b's"
         );
 
-        let sunday = Pattern::fixed_weekday(Weekday::Sunday, &b, &a).starting(date(2027, 1, 10));
+        let sunday = Pattern::fixed_weekday(&a, Weekday::Sunday, &b).starting(date(2027, 1, 10));
         assert_eq!(sunday.anchor_on(), Some(date(2027, 1, 4)));
         assert_eq!(sunday.member_on(date(2027, 1, 10)), Some(&b));
     }

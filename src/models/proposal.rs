@@ -155,8 +155,8 @@ impl Proposal {
     ///
     /// [`Error::NotAMember`], [`Error::NotAllowed`] when `can_answer` says no,
     /// [`Error::ProposalClosed`] for one answered already, [`Error::ProposalExpired`] for one past
-    /// [`expires_at`](Self::expires_at), which it marks expired, and [`Error::InPast`] once its
-    /// first day has gone by in the rota's time zone.
+    /// [`expires_at`](Self::expires_at), which changes nothing as `rota:expire` marks it, and
+    /// [`Error::InPast`] once its first day has gone by in the rota's time zone.
     pub async fn accept<M: HasRotas>(&self, by: &M) -> laravel::Result<Self> {
         answer(self, by, ProposalStatus::Accepted, "accept").await
     }
@@ -203,7 +203,7 @@ async fn answer<M: HasRotas>(
     action: &'static str,
 ) -> laravel::Result<Proposal> {
     let (rota, id, member) = (proposal.rota_id, proposal.id, Member::of(by));
-    let answered = db::transaction_with_attempts(ATTEMPTS, async |_| {
+    db::transaction_with_attempts(ATTEMPTS, async |_| {
         let rota = lock(rota).await?;
         let proposal = Proposals::of(rota.id).find_or_fail(id).await?;
         membership(rota.id, &member).await?;
@@ -214,12 +214,11 @@ async fn answer<M: HasRotas>(
             }
             .into());
         }
-        // Too late: it's marked expired, as `rota:expire` would, and the answer refused once
-        // that's committed...
+        // Too late: refused with nothing written, so a caller's transaction that rolls back with
+        // the refusal, as a request's under row-level security does, loses nothing.
+        // `rota:expire` marks it...
         if !proposal.is_open() {
-            let version = bump(&rota).await?;
-            close(&rota, &proposal, ProposalStatus::Expired, None, version).await?;
-            return Ok(Err(Error::ProposalExpired { proposal: id }));
+            return Err(Error::ProposalExpired { proposal: id }.into());
         }
         let allowed = match status {
             ProposalStatus::Withdrawn => proposal.proposer() == member,
@@ -230,6 +229,7 @@ async fn answer<M: HasRotas>(
                 action,
                 proposal: id,
                 member: label(&member),
+                proposer: label(&proposal.proposer()),
             }
             .into());
         }
@@ -239,12 +239,9 @@ async fn answer<M: HasRotas>(
         } else {
             bump(&rota).await?
         };
-        close(&rota, &proposal, status, Some(&member), version)
-            .await
-            .map(Ok)
+        close(&rota, &proposal, status, Some(&member), version).await
     })
-    .await?;
-    Ok(answered?)
+    .await
 }
 
 /// Marks proposal `id` of `rota` expired if it's open past its expiry, under the rota's lock, as
@@ -355,6 +352,21 @@ impl Proposals {
     pub fn limit(mut self, count: u64) -> Self {
         self.limit = Some(count);
         self
+    }
+
+    /// The first of them, the latest: `None` for none.
+    ///
+    /// ```no_run
+    /// # async fn example(rota: laravel_rota::Rota) -> laravel::Result<()> {
+    /// let waiting = rota.proposals().open().first().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get)'s.
+    pub async fn first(self) -> laravel::Result<Option<Proposal>> {
+        Ok(self.limit(1).get().await?.pop())
     }
 
     /// The proposal `id` of the rota, or [`Error::ProposalNotFound`], a `404`: where a route that

@@ -68,7 +68,11 @@ laravel-rota = { git = "https://github.com/riseno/laravel-rota" }
 # laravel-rota = { git = "https://github.com/riseno/laravel-rota", features = ["organization"] }
 ```
 
-laravel-rota 0.1 is for laravel-rust 0.4.0 (pin it: `laravel = { package = "laravel-rust", version = "=0.4.0" }`) and, with the feature, laravel-organization 0.4. It needs Rust 1.99 or newer.
+laravel-rota 0.1 is for laravel-rust 0.4.0 and, with the feature, laravel-organization 0.4. It needs Rust 1.99 or newer. `laravel new app --rust` makes a laravel-rust 0.5 app, so pin its `laravel-rust` line to 0.4.0 and keep the features it has:
+
+```toml
+laravel-rust = { version = "=0.4.0", features = ["database-postgres"] }   # the starter's features
+```
 
 ```rust,no_run
 # use laravel::Application;
@@ -124,7 +128,7 @@ let rota = Rota::create()
 | `Pattern::week_on_week_off(&a, &b)` | Seven days each, from the anchor |
 | `Pattern::every_other_weekend(&home, &weekend)` | `weekend` has Friday to Sunday of the start's week and of every other week after it |
 | `Pattern::two_two_three(&a, &b)` | `aabbaaa bbaabbb`, from a Monday |
-| `Pattern::fixed_weekday(Weekday::Wednesday, &b, &a)` | `b` every Wednesday, `a` the rest |
+| `Pattern::fixed_weekday(&home, Weekday::Wednesday, &b)` | `b` every Wednesday, `home` the rest |
 | `Pattern::weekly([&a, &a, &a, &b, &b, &b, &b])` | A week, Monday first |
 | `Pattern::blocks([(&a, 2), (&b, 2), (&a, 5), (&b, 5)])` | Runs of days: 2-2-5-5 |
 | `Pattern::cycle([&sam, &kim, &alex])` | Any cycle of 1 to 28 days, a member a day |
@@ -134,7 +138,9 @@ let rota = Rota::create()
 - **A day belongs to the member who has it after that day's handover.** They take over at its handover time and keep it until the handover of the next day that's someone else's.
 - **Members** are the models given with `.members([..])`, of one type per call, and everyone a pattern gives days to. Each is kept as its morph name and its key as text. In 0.1 a member stays one.
 - **A swap gives days, not a say:** its member, such as a grandparent given a weekend, has those days and isn't a member by that, so they can't propose, answer or change the rota.
-- **A rota may start with members and no pattern,** so its first pattern can be proposed by one member and accepted by another, as two homes sharing children agree on one.
+- **The member with the rest of the days comes first** in `every_other_weekend` and `fixed_weekday`, and the one with the first days in the others.
+- **A rota may start with members and no pattern,** so its first pattern can be proposed by one member and accepted by another, as two homes sharing children agree on one. A proposed pattern starts today or later, a rota's first too: only the one a rota is made with, `.pattern(..)` here, may start in the past. To keep a cycle that began before, anchor it there: `.anchored_on(date(2027, 1, 4)).starting(today)`.
+- **`.id(uuid)`,** a new random UUID from the client, makes a retried create, from the same `by`, return the rota the first try made, on any server. Anyone else's is `IdTaken`.
 - **`by`** is kept as the creator and in the history. It doesn't make them a member.
 - **Refused:** an unknown time zone (`InvalidTimeZone`), and a pattern with no start, or a cycle of more than 28 days (`InvalidPattern`).
 
@@ -149,7 +155,7 @@ let rota = Rota::create()
 let saturday = rota.on(date(2027, 1, 9)).await?;     // Option<Member>: who has the day after its handover
 
 if let Some(span) = rota.at(laravel::now()).await? { // who has it now, since when and until when
-    let home: Option<Household> = span.member.model().await?;
+    let home: Option<Household> = span.member.find_in(Household::query()).await?;  // Household::scoped() in an organization
     let ends_at = span.ends_at;                      // None when nobody else ever has a day
 }
 
@@ -166,9 +172,11 @@ let body = serde_json::json!({
 
 - **`on(day)`** is `None` before the first pattern starts, and **`at(instant)`** before the first handover.
 - **`between`** gives whole spans: the first may start before `from`, and the last end after `until`. A span is exact however long, across pattern changes and swaps.
-- **`span.member.is(&model)`** says whether it's that model, and **`model::<M>()`** loads it: `None` for another kind of model, or one that's gone. A model that belongs to a laravel-organization organization is refused there by its guard, so read it through its own scope, as `Household::scoped().find(..)` with `span.member.member_id`.
+- **`span.member.is(&model)`** says whether it's that model, and **`find_in(query)`** loads it with the query your application reads that model with: `None` for another kind of model, or one that's gone or out of the query's reach. A model that belongs to a laravel-organization organization is read with `Household::scoped()`, so it's found in the current organization alone, and outside one it fails closed; its unscoped `Household::query()` is refused by the guard.
 - **`patterns()`** come earliest first, each in effect until the next one starts. **`swaps()`** come in the order they were agreed, and a later one wins on the days they share.
 - **The JSON is compact,** so a phone can do the same sum offline. A pattern is `{starts_on, anchor_on, members: [{member_type, member_id}], days: [0, 0, 1, ..], handover_at: "17:00:00", handover_on: {"monday": "08:30:00"}}`, and a swap is `{starts_on, ends_on, member}`. Both read back with serde, and `rota.version` makes an ETag.
+- **The `Rota` in hand keeps the version it was read at:** a proposal, an answer or a change takes the next one, so `rota.fresh().await?` reads it again, as for a response after `propose`. `rename` and `update_meta` reload it themselves.
+- **An ETag from `version` misses an expiry for up to a minute:** `is_open()` and `proposals().open()` drop a proposal at its `expires_at`, and the version moves when `rota:expire` marks it, within the minute. A client that shows open proposals checks `expires_at` itself, or keeps its cached copy for less than a minute.
 
 ## Propose a change
 
@@ -238,7 +246,7 @@ if proposal.is_open() { /* show Accept and Decline */ }
 
 - **When.** A proposal expires at the handover of its first day, when that day's member would take over, or a new pattern's own handover on its start, or sooner with `.expires_at(at)`. One that no one could answer in time is refused with `InPast`, such as a swap of today after today's handover.
 - **`rota:expire`** runs every minute in the scheduler, so run `schedule:run` every minute from cron, or `schedule:work` in development. It marks the proposals no one answered expired, in every organization, each under its rota's lock, with a line of history and `ProposalAnswered { status: Expired }`. It's safe on every server at once.
-- **An answer that comes too late,** after `expires_at` but before the command ran, marks the proposal expired, as the command would, and is refused with `ProposalExpired`. `is_open()` and `proposals().open()` leave such a proposal out either way.
+- **An answer that comes too late,** after `expires_at` but before the command ran, is refused with `ProposalExpired` and changes nothing, so it's the same in a request that rolls back with the refusal, as one does under `row_level_security()`. The command marks the proposal expired within the minute, with its history line and event, and `is_open()` and `proposals().open()` leave it out already.
 
 ## Change it straight away
 
@@ -267,7 +275,7 @@ rota.change(&lead)
 // Where a route starts: a 404 for anyone who isn't in the rota
 let rota = park_road.rotas().find_or_fail(id).await?;
 
-let all = park_road.rotas().get().await?;           // oldest first; also .limit(n) and .find(id)
+let all = park_road.rotas().get().await?;           // oldest first; also .first(), .limit(n) and .find(id)
 let page = park_road.rotas().paginate(25).await?;   // from the request's ?page=
 let theirs = rota.has_member(&jordans).await?;      // true
 let members = rota.members().await?;                // Vec<Member>, in the order they joined
@@ -438,7 +446,10 @@ events.assert_dispatched::<ProposalMade>();
 
 // Past its first handover, nobody having answered
 app.travel_to("2027-01-16T17:00:00Z".parse::<laravel::time::Timestamp>().expect("an instant"));
-app.command("rota:expire").await.assert_successful();
+app.command("rota:expire")
+    .await
+    .assert_successful()
+    .assert_error_output_contains("Proposals expired: 1.");   // a status line, on stderr
 # Ok(()) }
 ```
 
@@ -462,6 +473,7 @@ pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<(
 
 - **Rotas live in an organization:** a request behind `IdentifyOrganization`, a job with `InOrganization` (a rota event's queued listener with `InRotaOrganization`, below), or `organization.execute(..)`. Outside one, every call fails with `NoCurrentOrganization`, so nothing is read or written without one.
 - **Another organization's rota is out of reach.** Held from before, it's `RotaNotFound` to a change, a proposal, an answer, a rename or a delete, and reads as empty: no members, days, spans, proposals or history. `member.rotas()` lists the current organization's alone.
+- **A member that belongs to the organization,** such as a `#[belongs_to_organization]` `Household`, is loaded through its scope: `span.member.find_in(Household::scoped())` finds it in the current organization alone, and fails closed outside one.
 - **Row-level security** on PostgreSQL: the tables are scoped, so turn it on for them in a migration of yours, as above, and put `row_level_security()` on laravel-organization's provider. `rota:expire` reads every organization's due proposals past it and expires each in its own.
 - **Queued listeners** of the package's events run in the rota's organization with `InRotaOrganization`, not laravel-organization's `InOrganization`. An event dispatched inside `organization.execute(..)`, as a scheduled command's is, reaches its queued listeners without the organization, as laravel-rust 0.4 runs after-commit work in a task of its own, outside `execute`. `InRotaOrganization` takes the organization from the event, wherever it was dispatched, and fails the job for good once the organization is trashed, deleted or suspended. Without the feature, leave `middleware` out.
 
@@ -494,7 +506,7 @@ impl PushHandover {
 ## Many servers at once
 
 - **Every change to a rota locks its row,** so its changes happen one at a time whichever server makes them: each takes the next `version`, none skipped or shared, a member joins once, and of two swaps of the same days, the one that committed last wins. On PostgreSQL and MySQL that's `SELECT .. FOR UPDATE`; SQLite takes its write lock when the transaction begins. Deadlock victims are retried up to five times.
-- **Of two answers to one proposal at once,** one wins and the other is `ProposalClosed`; of two proposals of one day, one is open and the other is `Overlaps`; an accept as `rota:expire` runs records the expiry once. Retries of one `.id(..)` make one proposal, and the same ID sent to another rota at the same moment is `IdTaken`.
+- **Of two answers to one proposal at once,** one wins and the other is `ProposalClosed`; of two proposals of one day, one is open and the other is `Overlaps`; an accept as `rota:expire` runs records the expiry once. Retries of one `.id(..)` make one proposal, and the same ID sent to another rota at the same moment is `IdTaken`; retries of a create with its `.id(..)` make one rota.
 - **On MySQL the tables compare text as it's written** (`utf8mb4_0900_bin`), not as its default collation does, so the keys `Kim` and `kim` are two members.
 - **`tests/distributed.rs`** races these on two and three servers, on SQLite, PostgreSQL 16 (as a role without `BYPASSRLS`) and MySQL 8.4, as CI does.
 
@@ -503,7 +515,7 @@ impl PushHandover {
 - Changing a rota's time zone.
 - Removing a member: in 0.1 a member stays one.
 - Holidays as a layer of their own: swap their days.
-- Changes that start before today: past days keep what they had. A rota's first pattern may start in the past.
+- Changes that start before today: past days keep what they had. Only the pattern a rota is made with, `Rota::create().pattern(..)`, may start in the past; a proposed one, a rota's first too, starts today or later.
 - Swaps of part of a day: a swap is whole days, from handover to handover.
 - Reminders before a handover: schedule them from `at` and `between`.
 - Handing spans to laravel-calendar's feeds.

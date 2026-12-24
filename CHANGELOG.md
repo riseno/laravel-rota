@@ -6,17 +6,17 @@ Unreleased, for `laravel-rust` 0.4.0 and laravel-organization 0.4.
 
 The first version, for Laravel Rust 0.4, on SQLite, PostgreSQL and MySQL. The [README](README.md) shows each part and [docs/api.md](docs/api.md) lists every item.
 
-- Rotas of any model with any key (`HasRotas`): `i64`, `u64`, `Uuid` or `String`. `Rota::create()` with a name, an IANA time zone, the application's `meta`, a creator, members and an optional first pattern that may start in the past.
-- Patterns: a cycle of 1 to 28 days from an anchor, with templates for week on, week off, every other weekend, 2-2-3, a fixed weekday, a week, blocks and any cycle, and a handover time of day with an optional time per weekday.
-- Who has it: `rota.on(day)`, `rota.at(instant)` with the span's start and end, and `rota.between(from, until)`, exact however long a span is. `patterns()` and `swaps()` give the compact JSON a phone can work the days out from.
+- Rotas of any model with any key (`HasRotas`): `i64`, `u64`, `Uuid` or `String`. `Rota::create()` with a name, an IANA time zone, the application's `meta`, a creator, members, an optional first pattern that may start in the past, and `.id(uuid)` so a retried create returns the rota it made.
+- Patterns: a cycle of 1 to 28 days from an anchor, with templates for week on, week off, every other weekend, 2-2-3, a fixed weekday, a week, blocks and any cycle (the member with the rest of the days first), and a handover time of day with an optional time per weekday.
+- Who has it: `rota.on(day)`, `rota.at(instant)` with the span's start and end, and `rota.between(from, until)`, exact however long a span is. `patterns()` and `swaps()` give the compact JSON a phone can work the days out from. `member.find_in(query)` loads a member's model with the application's own query, `Household::scoped()` for one in an organization.
 - Clock changes by laravel-calendar's rule: a skipped time keeps the offset from before, a repeated time is the first, and `at` compares instants. Tested for London, New York, Santiago, Havana and Nuuk.
-- Proposals: `rota.propose(&member)` swaps days, a trade in one answer, or proposes a new pattern, a rota's first too. `accept`, `decline` and `withdraw`, with `HasRotas::can_answer` for who may answer; overlapping open proposals refused; `.id(uuid)` retries that make one proposal on any server; `.note(..)`; `proposals().open()`.
-- Expiry at a proposal's first handover, or sooner with `.expires_at(..)`, marked by `rota:expire` every minute across organizations, and by a late answer.
+- Proposals: `rota.propose(&member)` swaps days, a trade in one answer, or proposes a new pattern, a rota's first too, from today on. `accept`, `decline` and `withdraw`, with `HasRotas::can_answer` for who may answer; overlapping open proposals refused; `.id(uuid)` retries that make one proposal on any server; `.note(..)`; `proposals().open()`.
+- Expiry at a proposal's first handover, or sooner with `.expires_at(..)`, marked by `rota:expire` every minute across organizations. A late answer is refused and changes nothing, so a request that rolls back with it loses nothing.
 - Straight changes for a rota one side runs (`rota.change(&by)`), each a proposal accepted as it's made, so every change of days has a proposal and the history points to it.
-- `member.rotas()` with `find_or_fail` (a `404` for non-members), `limit`, `find` and `paginate`; `rota.has_member`, `members()`, `rename`, `update_meta` and `delete(&by)`.
+- `member.rotas()` with `find_or_fail` (a `404` for non-members), `first`, `limit`, `find` and `paginate`; `rota.has_member`, `members()`, `fresh()`, `rename`, `update_meta` and `delete(&by)`.
 - Who may: every change, proposal, answer, rename and delete is by a member (`NotAMember`), and members are those a rota was made with and its patterns name. A swap gives days and no say, so a grandparent given a weekend can't answer for the homes, and a pattern read from JSON keeps only the members it gives days to.
-- A plain history, one line per thing that happened (`rota.history()`, with `latest`, `limit` and `paginate`), and a `version` every change takes, for ETags.
+- A plain history, one line per thing that happened (`rota.history()`, with `latest`, `first`, `limit` and `paginate`), and a `version` every change takes, for ETags.
 - Events carrying IDs alone: `RotaCreated`, `RotaUpdated`, `RotaDeleted`, `RotaChanged`, `ProposalMade` and `ProposalAnswered`.
-- Refusals as `laravel_rota::Error`, each with its status, a short message, a stable `code()` and a developer's `hint()`, rendered as JSON by the provider.
+- Refusals as `laravel_rota::Error`, each with its status, a short message, a stable `code()` and a developer's `hint()` that says what to do next, rendered as JSON by the provider.
 - Every change locks the rota's row, so versions are unique and gap-free on many servers at once, tested with races on two and three servers.
 - The `organization` feature: rotas per laravel-organization organization, behind its guard and row-level security (`TABLES`), with `events::InRotaOrganization` for queued listeners, and exports and purges that take the rota rows.

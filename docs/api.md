@@ -26,6 +26,7 @@ A model that has days in rotas, with an empty `impl`. Its key may be `i64`, `u64
 | --- | --- |
 | `.limit(n)` | At most `n` |
 | `.get()` | `Vec<Rota>` |
+| `.first()` | `Option<Rota>`: the oldest |
 | `.find(id)` | `Option<Rota>`, while it's a member of the rota |
 | `.find_or_fail(id)` | `Rota`, or `Error::RotaNotFound` (`404`) for a rota it isn't in: where a route starts |
 | `.paginate(per_page)` | `laravel::pagination::Paginator<Rota>`, from the request's `page` |
@@ -41,16 +42,17 @@ Who has days: `member_type` (the morph name, such as `household`) and `member_id
 | `Member::new(member_type, member_id)` | The member, as a row names one |
 | `Member::of(&model)` | Any `#[model]` as a member |
 | `is(&model)` | `bool`: whether it's that model |
-| `model::<T>()` | `Option<T>`: the model, `None` for another kind of model or one that's gone. It reads the default connection's table past the model's own scopes, and only the model whose key is exactly `member_id`. laravel-organization's guard refuses it for a model that belongs to an organization: read that one with `T::scoped().find(..)` |
+| `find_in(query)` | `Option<T>`: the model, read with `query`, a `laravel::db::Builder<T>`, such as `Household::scoped()` for a model that belongs to a laravel-organization organization (the current organization's alone, and `NoCurrentOrganization` outside one) or `User::query()` for one that doesn't. `None` for another kind of model, or one that's gone or out of the query's reach; only the model whose key is exactly `member_id`. A scoped model's unscoped `query()` is refused by laravel-organization's guard (`UnscopedQuery`) |
 
 ## `Rota`
 
-Fields: `id: Uuid`, `name: Option<String>`, `time_zone: String` (IANA), `meta: Value` (`{}` for none), `version: i64` (up by one with every change), `created_by_type` and `created_by_id: Option<String>`, `created_at`, `updated_at`; `organization_id` isn't serialized. It serializes for a response as it is.
+Fields: `id: Uuid`, `name: Option<String>`, `time_zone: String` (IANA), `meta: Value` (`{}` for none), `version: i64` (up by one with every change; a `Rota` in hand keeps the version it was read at, so `fresh()` reads it again), `created_by_type` and `created_by_id: Option<String>`, `created_at`, `updated_at`; `organization_id` isn't serialized. It serializes for a response as it is.
 
 | Method | Returns |
 | --- | --- |
 | `Rota::create()` | [`PendingRota`](#pendingrota); await it for the `Rota` |
 | `Rota::find_in_organization(id)` | `Option<Rota>` in the current organization, whoever asks: for jobs and admin screens; a route uses `member.rotas().find_or_fail(id)` |
+| `fresh()` | `Option<Rota>`: it again, as the database has it now, such as at the version a proposal or an answer took; `None` once it's deleted |
 | `members()` | `Vec<Member>`, in the order they joined: those it was made with and those its patterns name. A swap's member isn't one by that |
 | `has_member(&M or &Member)` | `bool` |
 | `on(day)` | `Option<Member>`: who has the day after its handover, with the agreed swaps; `None` before the first pattern starts |
@@ -72,12 +74,13 @@ Fields: `id: Uuid`, `name: Option<String>`, `time_zone: String` (IANA), `meta: V
 
 | Method | Sets |
 | --- | --- |
+| `.id(uuid)` | The client's ID, a new random UUID for each rota: a retry with the same ID and the same `by`, on any server, returns the rota the first try made, whatever it's become since; anyone else's, or another organization's, is `Error::IdTaken` |
 | `.name(name)` | Its name |
 | `.time_zone(name)` | An IANA time zone, `UTC` by default; an unknown one is `Error::InvalidTimeZone` |
 | `.meta(json)` | The application's own details, stored as given |
 | `.by(&M)` | Its creator, kept on the row and in the history; not a member by that |
 | `.members([&a, &b])` | Members before any pattern gives them days, of one type per call; a pattern's members join by themselves, and a swap's don't |
-| `.pattern(Pattern)` | Its first pattern, which may start in the past |
+| `.pattern(Pattern)` | Its first pattern, which may start in the past. A proposed pattern, a rota's first too, starts today or later |
 
 Awaiting it makes the rota at version 1, with a history line (`Created`) and `RotaCreated`.
 
@@ -92,10 +95,10 @@ A cycle of 1 to 28 days, each with its member, from an anchor, and the time of d
 | `Pattern::weekly([a; 7])` | A week, Monday first |
 | `Pattern::week_on_week_off(a, b)` | `blocks([(a, 7), (b, 7)])` |
 | `Pattern::every_other_weekend(home, weekend)` | Two weeks from a Monday: `weekend` has the first Friday to Sunday, `home` the rest |
-| `Pattern::fixed_weekday(weekday, member, others)` | A week: `member` on `weekday`, `others` the rest |
+| `Pattern::fixed_weekday(home, weekday, member)` | A week: `member` on `weekday`, `home` the rest |
 | `Pattern::two_two_three(a, b)` | Two weeks from a Monday: `aabbaaa bbaabbb` |
 
-Each takes `&M`, `&Member` or `Member`. `weekly`, `every_other_weekend`, `fixed_weekday` and `two_two_three` are weekly: their cycle starts on the Monday on or before the start.
+Each takes `&M`, `&Member` or `Member`. The member with the rest of the days comes first in `every_other_weekend` and `fixed_weekday`. `weekly`, `every_other_weekend`, `fixed_weekday` and `two_two_three` are weekly: their cycle starts on the Monday on or before the start.
 
 | Method | Sets or returns |
 | --- | --- |
@@ -146,7 +149,7 @@ A model of `rota_proposals`. Fields: `id: Uuid`, `rota_id`, `status: ProposalSta
 | `decline(&M)` | The same without the change: a line (`Declined`) and `ProposalAnswered` |
 | `withdraw(&M)` | The same, for the proposer alone: a line (`Withdrawn`) and `ProposalAnswered` |
 
-An answer is checked in this order: `RotaNotFound`, `ProposalNotFound`, `NotAMember`, `ProposalClosed` (answered before), `ProposalExpired` (past `expires_at`: the expiry is recorded, as `rota:expire` would, then refused), `NotAllowed` (`can_answer` says no, or a withdrawal by anyone but the proposer), then `InPast` again for an accept.
+An answer is checked in this order: `RotaNotFound`, `ProposalNotFound`, `NotAMember`, `ProposalClosed` (answered before), `ProposalExpired` (past `expires_at`: refused with nothing written, so it's the same when the caller's transaction rolls back with the refusal, as a request's does under `row_level_security()`; `rota:expire` marks it expired within the minute), `NotAllowed` (`can_answer` says no, or a withdrawal by anyone but the proposer), then `InPast` again for an accept.
 
 `Proposal` is a `#[model]`, so it has `create`, `update` and `delete`: don't write with them. Write through `Rota` and `Proposal`'s answers, which lock the rota, take the version, record the history and dispatch the events.
 
@@ -162,9 +165,10 @@ An answer is checked in this order: `RotaNotFound`, `ProposalNotFound`, `NotAMem
 
 | Method | Returns |
 | --- | --- |
-| `.open()` | Only those that may still be answered, as `is_open()` says |
+| `.open()` | Only those that may still be answered, as `is_open()` says. It changes at each `expires_at`, and the rota's version when `rota:expire` marks the proposal, within the minute, so an ETag from `version` lags it by up to a minute |
 | `.limit(n)` | At most `n` |
 | `.get()` | `Vec<Proposal>`, the latest first |
+| `.first()` | `Option<Proposal>`: the latest |
 | `.find_or_fail(id)` | `Proposal` of this rota, or `Error::ProposalNotFound` (`404`): where a route that answers one starts |
 
 ## `History`
@@ -175,6 +179,7 @@ An answer is checked in this order: `RotaNotFound`, `ProposalNotFound`, `NotAMem
 | `.oldest()` | Oldest first, as it is without `latest()` |
 | `.limit(n)` | At most `n` |
 | `.get()` | `Vec<HistoryEntry>` |
+| `.first()` | `Option<HistoryEntry>`: the oldest, or with `latest()` the newest |
 | `.paginate(per_page)` | `laravel::pagination::Paginator<HistoryEntry>`, from the request's `page` |
 
 ### `HistoryEntry`
@@ -202,7 +207,7 @@ With the `organization` feature, `events::InRotaOrganization(event.organization_
 
 | Command | Schedule | What it does |
 | --- | --- | --- |
-| `rota:expire` | Every minute | Marks expired the open proposals past `expires_at`, in every organization, each in its own organization, under its rota's lock and in a transaction of its own: the next version, a history line (`Expired`, by no one) and `ProposalAnswered { status: Expired }`. It prints `Proposals expired: n.` and is safe on every server at once |
+| `rota:expire` | Every minute | Marks expired the open proposals past `expires_at`, in every organization, each in its own organization, under its rota's lock and in a transaction of its own: the next version, a history line (`Expired`, by no one) and `ProposalAnswered { status: Expired }`. It prints `Proposals expired: n.` as a status line, to stderr (`assert_error_output_contains` in a test), and is safe on every server at once |
 
 ## `Error`
 
@@ -213,16 +218,16 @@ With the `organization` feature, `events::InRotaOrganization(event.organization_
 | `RotaNotFound { rota }` | 404 | `rota.not_found` | Rota not found | No such rota in the current organization, or, from `member.rotas()`, none the member is in |
 | `ProposalNotFound { proposal }` | 404 | `rota.proposal_not_found` | Proposal not found | No such proposal in the rota |
 | `NotAMember { rota, member }` | 403 | `rota.not_a_member` | Not a member of this rota | Proposing, answering, changing, renaming or deleting by someone who isn't a member |
-| `NotAllowed { action, proposal, member }` | 403 | `rota.not_allowed` | You may not accept (decline, withdraw) this proposal | `can_answer` says no, by default to the proposer; a withdrawal by anyone else |
+| `NotAllowed { action, proposal, member, proposer }` | 403 | `rota.not_allowed` | You may not accept (decline, withdraw) this proposal | `can_answer` says no, by default to the proposer; a withdrawal by anyone else |
 | `ProposalClosed { proposal, status }` | 409 | `rota.proposal_closed` | This proposal is accepted (declined, ..) | Answering one that was answered, withdrawn or expired |
-| `ProposalExpired { proposal }` | 409 | `rota.proposal_expired` | This proposal has expired | Answering one past `expires_at`, which it marks expired |
+| `ProposalExpired { proposal }` | 409 | `rota.proposal_expired` | This proposal has expired | Answering one past `expires_at`; nothing changes, and `rota:expire` marks it expired |
 | `Overlaps { proposal }` | 409 | `rota.overlaps` | These days are in another open proposal | A swap proposal sharing a day with an open one, or a pattern proposal while another is open |
-| `IdTaken { id }` | 409 | `rota.id_taken` | This ID is taken | A client's ID that's another member's, or another rota's, in any organization: make each a new random UUID |
+| `IdTaken { id }` | 409 | `rota.id_taken` | This ID is taken | A client's ID that's another member's, another rota's or another creator's, in any organization: make each a new random UUID |
 | `InvalidTimeZone { time_zone }` | 422 | `rota.invalid_time_zone` | Unknown time zone | A time zone that isn't IANA's |
-| `InvalidPattern { reason }` | 422 | `rota.invalid_pattern` | This pattern can't be used: .. | No start, or a cycle of 0 or more than 28 days |
-| `InvalidSwap { reason }` | 422 | `rota.invalid_swap` | This swap can't be made: .. | A swap that ends before it starts, or starts before the first pattern |
+| `InvalidPattern { reason, next }` | 422 | `rota.invalid_pattern` | This pattern can't be used: .. | No start, or a cycle of 0 or more than 28 days |
+| `InvalidSwap { reason, next }` | 422 | `rota.invalid_swap` | This swap can't be made: .. | A swap that ends before it starts, or starts before the first pattern |
 | `EmptyChange` | 422 | `rota.empty_change` | A change needs days to swap or a new pattern | Neither, or both |
-| `InPast { day }` | 422 | `rota.in_past` | A change can't start before today | A first day before today in the rota's time zone, or a proposal no one could answer before it expires |
+| `InPast { day }` | 422 | `rota.in_past` | A change can't start before today | A first day before today in the rota's time zone (a proposed pattern, a rota's first too), or a proposal no one could answer before it expires |
 
 With the `organization` feature, every call outside an organization fails with laravel-organization's `NoCurrentOrganization`.
 

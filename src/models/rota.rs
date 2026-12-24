@@ -54,7 +54,9 @@ pub struct Rota {
     /// The application's own details, such as who it's for, `{}` for none.
     pub meta: Value,
     /// Its version, up by one with every change: a pattern, a swap, a proposal, an answer, a new
-    /// name or new `meta`.
+    /// name or new `meta`. A `Rota` in hand keeps the version it was read at, but for
+    /// [`rename`](Self::rename) and [`update_meta`](Self::update_meta), which reload it:
+    /// [`fresh`](Self::fresh) reads it again.
     pub version: i64,
     pub created_by_type: Option<String>,
     pub created_by_id: Option<String>,
@@ -94,6 +96,7 @@ impl Rota {
     /// ```
     pub fn create() -> PendingRota {
         PendingRota {
+            id: None,
             name: None,
             time_zone: "UTC".to_owned(),
             meta: json!({}),
@@ -122,6 +125,25 @@ impl Rota {
             .first()
             .await?;
         Ok(row.map(Self::from))
+    }
+
+    /// It again, as the database has it now, such as at the version a proposal or an answer
+    /// took: `None` once it's deleted.
+    ///
+    /// ```no_run
+    /// # use laravel::time::civil::date;
+    /// # async fn example(rota: laravel_rota::Rota, park_road: impl laravel_rota::HasRotas, jordans: impl laravel_rota::HasRotas) -> laravel::Result<()> {
+    /// let proposal = rota.propose(&park_road).swap(date(2027, 1, 16), date(2027, 1, 17), &jordans).await?;
+    /// let body = serde_json::json!({ "rota": rota.fresh().await?, "proposal": proposal });
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the database can't be read, and with the `organization` feature, when no
+    /// organization is current.
+    pub async fn fresh(&self) -> laravel::Result<Option<Self>> {
+        Self::find_in_organization(self.id).await
     }
 
     /// Its members, in the order they joined: those given with
@@ -497,6 +519,7 @@ pub(crate) async fn set_pattern(
 #[derive(Clone, Debug)]
 #[must_use = "a rota is made when it's awaited"]
 pub struct PendingRota {
+    id: Option<Uuid>,
     name: Option<String>,
     time_zone: String,
     meta: Value,
@@ -506,6 +529,25 @@ pub struct PendingRota {
 }
 
 impl PendingRota {
+    /// The client's own ID for it, a new random UUID for each rota: a retry with the same ID and
+    /// the same [`by`](Self::by), on any server, returns the rota the first try made, whatever
+    /// it's become since, rather than making a second. Anyone else's, or another organization's,
+    /// is refused with [`Error::IdTaken`].
+    ///
+    /// ```no_run
+    /// # async fn example<H: laravel_rota::HasRotas>(park_road: H, jordans: H, client_id: laravel::str::Uuid) -> laravel::Result<()> {
+    /// let rota = laravel_rota::Rota::create()
+    ///     .id(client_id)
+    ///     .by(&park_road)
+    ///     .members([&park_road, &jordans])
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn id(mut self, id: Uuid) -> Self {
+        self.id = Some(id);
+        self
+    }
+
     /// Its name, such as `Maya and Leo` or `Platform on call`.
     ///
     /// ```
@@ -584,10 +626,19 @@ impl PendingRota {
         if let Some(pattern) = &self.pattern {
             pattern.check()?;
         }
-        db::transaction(async |_| {
-            let by = self.by.as_ref();
+        let id = self.id.unwrap_or_else(laravel::str::uuid7);
+        let by = self.by.as_ref();
+        let made = db::transaction(async |_| {
+            // A retry that comes after its first try...
+            if RotaRow::in_organization()?
+                .filter(RotaRow::id.eq(id))
+                .exists()
+                .await?
+            {
+                return Ok(None);
+            }
             let rota = create!(RotaRow {
-                id: laravel::str::uuid7(),
+                id,
                 name: self.name.clone(),
                 time_zone: &self.time_zone,
                 meta: self.meta.clone(),
@@ -607,9 +658,31 @@ impl PendingRota {
             }
             .dispatch()
             .await?;
-            Ok(Rota::from(rota))
+            Ok(Some(Rota::from(rota)))
         })
-        .await
+        .await;
+        match made {
+            Ok(Some(rota)) => Ok(rota),
+            // Made already, by an earlier try on this server or another, or it's someone else's
+            // ID...
+            Ok(None) => made_already(id, by).await,
+            Err(error) if db::is_unique_violation(&error) => made_already(id, by).await,
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The rota `id`, when `by` made it before: a retry. Another's is refused.
+async fn made_already(id: Uuid, by: Option<&Member>) -> laravel::Result<Rota> {
+    let made = Rota::find_in_organization(id).await?;
+    match made {
+        Some(rota)
+            if rota.created_by_type.as_deref() == by.map(|by| by.member_type.as_str())
+                && rota.created_by_id.as_deref() == by.map(|by| by.member_id.as_str()) =>
+        {
+            Ok(rota)
+        }
+        _ => Err(Error::IdTaken { id }.into()),
     }
 }
 
