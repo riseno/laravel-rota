@@ -11,8 +11,6 @@ homepage = "https://packages.atomesh.io/packages/laravel-rota"
 keywords = ["laravel", "rota", "custody", "shifts", "on-call"]
 categories = ["web-programming", "database", "date-and-time"]
 exclude = [".env", "*.sqlite*"]
-# Off until the first release.
-publish = false
 
 [package.metadata.docs.rs]
 # Models need a database driver to build.

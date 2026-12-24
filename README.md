@@ -2,8 +2,6 @@
 
 Rotas for [Laravel Rust](https://github.com/laravel/rust-framework): who has it when, from a repeating cycle of days with handovers at a time of day, swaps and pattern changes that one member proposes and another accepts, a plain history, and events, for any model and across clock changes. Custody between two homes, on-call and shift rotas, a shared car, a holiday home or chore turns. With the `organization` feature, each laravel-organization organization has rotas of its own.
 
-> 0.1.0 is unreleased: nothing is on crates.io yet, so depend on the Git repository.
-
 ## At a glance
 
 ```rust,no_run
@@ -64,8 +62,8 @@ Every type, method, event, table and message is in the [reference](docs/api.md).
 
 ```toml
 [dependencies]
-laravel-rota = { git = "https://github.com/riseno/laravel-rota" }
-# laravel-rota = { git = "https://github.com/riseno/laravel-rota", features = ["organization"] }
+laravel-rota = "0.1"
+# laravel-rota = { version = "0.1", features = ["organization"] }
 ```
 
 laravel-rota 0.1 is for laravel-rust 0.4.0 and, with the feature, laravel-organization 0.4. It needs Rust 1.99 or newer. `laravel new app --rust` makes a laravel-rust 0.5 app, so pin its `laravel-rust` line to 0.4.0 and keep the features it has:
