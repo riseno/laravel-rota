@@ -8,14 +8,20 @@ mod common;
 
 use std::sync::Mutex;
 
-use common::{application, cluster, cluster_with, error, household, instant, organization, rows};
+use common::{
+    User, application, base, cluster, cluster_with, error, household, instant, organization,
+    postgres, rows,
+};
+use laravel::db;
 use laravel::event::{Event, listener};
 use laravel::model::create;
 use laravel::storage;
 use laravel::time::civil::date;
-use laravel_organization::Organization;
-use laravel_rota::events::{InRotaOrganization, RotaChanged};
+use laravel_organization::{InOrganization, Organization, OrganizationServiceProvider};
+use laravel_rota::events::RotaChanged;
 use laravel_rota::prelude::*;
+
+laravel::db::migrations!(fn rls_migrations = "tests/rls-migrations");
 
 /// A home that belongs to an organization, as Housebell's households do.
 #[laravel_organization::belongs_to_organization]
@@ -284,8 +290,8 @@ pub struct Handover;
 
 #[listener(queued)]
 impl Handover {
-    fn middleware(event: &RotaChanged) -> InRotaOrganization {
-        InRotaOrganization(event.organization_id)
+    fn middleware(_: &RotaChanged) -> InOrganization {
+        InOrganization
     }
 
     async fn handle(event: Event<RotaChanged>) -> laravel::Result<()> {
@@ -299,21 +305,36 @@ impl Handover {
     }
 }
 
-/// An event dispatched inside `organization.execute(..)`, as a scheduled command's is, reaches a
-/// queued listener without the organization (laravel-rust 0.4 runs after-commit work in a task
-/// of its own), so `InRotaOrganization` takes it from the event.
+/// A rota event's queued listener, discovered as an app's is, runs in its rota's organization
+/// with `InOrganization`: the events run their listeners as they're dispatched, inside
+/// `organization.execute(..)`, so the job is made there. Held until the commit, it would run in
+/// none, or in the outer organization when an outer transaction holds it, as Acme's holds
+/// Globex's here. On PostgreSQL, with row-level security.
 #[tokio::test]
 async fn a_queued_listener_runs_in_its_rotas_organization_wherever_it_was_dispatched() {
     let cluster = cluster_with(1, |url, _| {
-        application(url)
-            .with_providers(|providers| {
-                providers.add(RotaServiceProvider::new());
-            })
-            .with_events(|events, _| {
-                events.discover(env!("CARGO_CRATE_NAME"));
-            })
+        let app = if postgres() {
+            base(url)
+                .with_migrations(rls_migrations())
+                .with_providers(|providers| {
+                    providers.add(OrganizationServiceProvider::<User>::new().row_level_security());
+                })
+        } else {
+            application(url)
+        };
+        app.with_providers(|providers| {
+            providers.add(RotaServiceProvider::new());
+        })
+        .with_events(|events, _| {
+            events.discover(env!("CARGO_CRATE_NAME"));
+        })
     })
     .await;
+    let acme = cluster.organization.clone();
+    let globex = cluster
+        .app()
+        .scope(async || organization("Globex").await)
+        .await;
 
     cluster
         .on(0, async || {
@@ -325,10 +346,31 @@ async fn a_queued_listener_runs_in_its_rotas_organization_wherever_it_was_dispat
         })
         .await
         .unwrap();
+    cluster
+        .app()
+        .scope(async || {
+            let (a, b) = (household("C").await, household("D").await);
+            let rota = globex
+                .execute(async || Rota::create().pattern(fortnightly(&a, &b)).await)
+                .await?;
+            acme.make_current();
+            db::transaction(async |_| {
+                globex
+                    .execute(async || {
+                        rota.change(&a)
+                            .swap(date(2027, 1, 6), date(2027, 1, 6), &b)
+                            .await
+                    })
+                    .await
+            })
+            .await
+        })
+        .await
+        .unwrap();
 
     assert_eq!(
         *FOUND.lock().unwrap(),
-        [(Some(cluster.organization.id), Some(2))]
+        [(Some(acme.id), Some(2)), (Some(globex.id), Some(2))]
     );
 }
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0
+
+Released on 2026-12-24, for `laravel-rust` 0.5.0 and laravel-organization 0.5.
+
+For `laravel-rust` 0.5.0. 0.1.x stays the line for `laravel-rust` 0.4.0. No migrations.
+
+- Requires `laravel-rust` 0.5.0 and, with the `organization` feature, laravel-organization 0.5.
+- The package's events run their listeners as they're dispatched (`#[event(at_dispatch)]`), inside the change's transaction. A queued listener's job is made then, in the rota's organization, and pushed once the transaction commits, so laravel-organization's `InOrganization` runs it in the rota's organization wherever the event was dispatched: inside `organization.execute(..)`, and inside another organization's `execute` within an outer transaction, whose commit ran a held listener in the outer organization.
+- A listener that isn't queued now runs under the rota's lock, and its error undoes the change, where it came back as an `AfterCommitError` after the commit.
+- `events::InRotaOrganization` is gone: laravel-organization's `InOrganization` does its work now.
+
+### Upgrading
+
+Move the application to `laravel-rust` 0.5.0 and laravel-organization 0.5 with their upgrade notes, and set `laravel-rota = "0.2"`.
+
+- In a rota event's queued listener, replace `InRotaOrganization(event.organization_id)` with `laravel_organization::InOrganization`.
+- Queue a listener that's slow, or that calls another service, as one that isn't queued holds the rota's lock while it runs.
+- Writes after a dropped connection: laravel-rust 0.5 runs a write outside a transaction again when the connection drops. Every write the package makes is in a transaction, so none is repeated.
+
 ## 0.1.0
 
 Released on 2026-12-24, for `laravel-rust` 0.4.0 and laravel-organization 0.4.

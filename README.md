@@ -62,15 +62,11 @@ Every type, method, event, table and message is in the [reference](docs/api.md).
 
 ```toml
 [dependencies]
-laravel-rota = "0.1"
-# laravel-rota = { version = "0.1", features = ["organization"] }
+laravel-rota = "0.2"
+# laravel-rota = { version = "0.2", features = ["organization"] }   # laravel-organization 0.5
 ```
 
-laravel-rota 0.1 is for laravel-rust 0.4.0 and, with the feature, laravel-organization 0.4. It needs Rust 1.99 or newer. `laravel new app --rust` makes a laravel-rust 0.5 app, so pin its `laravel-rust` line to 0.4.0 and keep the features it has:
-
-```toml
-laravel-rust = { version = "=0.4.0", features = ["database-postgres"] }   # the starter's features
-```
+laravel-rota 0.2 is for laravel-rust 0.5.0 and, with the feature, laravel-organization 0.5. It needs Rust 1.99 or newer. For laravel-rust 0.4, use laravel-rota 0.1.x.
 
 ```rust,no_run
 # use laravel::Application;
@@ -368,8 +364,8 @@ impl AskTheOtherHome {
 | `ProposalAnswered` | `proposal_id`, `status` | Accepted, declined, withdrawn or expired |
 
 - **They're in `laravel_rota::events`,** and carry IDs, never names or notes, so they're safe to queue.
-- **Each is dispatched inside the transaction that made the change,** and heard once it commits, never for one that rolled back.
-- **With the `organization` feature,** a queued listener runs in its rota's organization with `InRotaOrganization`, as [Organizations](#organizations) shows.
+- **Each is dispatched inside the transaction that made the change,** and runs its listeners as it's dispatched (`#[event(at_dispatch)]`). A queued listener's job is made then and pushed once the transaction commits, or dropped if it rolls back. A listener that isn't queued runs under the rota's lock, and its error undoes the change, so queue what's slow.
+- **With the `organization` feature,** a queued listener runs in its rota's organization with laravel-organization's `InOrganization`, as [Organizations](#organizations) shows.
 
 ## When a call is refused
 
@@ -452,7 +448,7 @@ app.command("rota:expire")
 ```
 
 - **The package reads `laravel::now()`,** so `app.travel_to(..)` and `app.travel(..)` move today, `at` and expiry. Pin the clock in tests that use dates: a change before today is `InPast`.
-- **`laravel::event::fake()`** records the events, once their transaction commits, and runs none of your listeners.
+- **`laravel::event::fake()`** records the events and runs none of your listeners.
 
 ## Organizations
 
@@ -469,25 +465,26 @@ pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<(
 }
 ```
 
-- **Rotas live in an organization:** a request behind `IdentifyOrganization`, a job with `InOrganization` (a rota event's queued listener with `InRotaOrganization`, below), or `organization.execute(..)`. Outside one, every call fails with `NoCurrentOrganization`, so nothing is read or written without one.
+- **Rotas live in an organization:** a request behind `IdentifyOrganization`, a job with `InOrganization` (a rota event's queued listener too, below), or `organization.execute(..)`. Outside one, every call fails with `NoCurrentOrganization`, so nothing is read or written without one.
 - **Another organization's rota is out of reach.** Held from before, it's `RotaNotFound` to a change, a proposal, an answer, a rename or a delete, and reads as empty: no members, days, spans, proposals or history. `member.rotas()` lists the current organization's alone.
 - **A member that belongs to the organization,** such as a `#[belongs_to_organization]` `Household`, is loaded through its scope: `span.member.find_in(Household::scoped())` finds it in the current organization alone, and fails closed outside one.
 - **Row-level security** on PostgreSQL: the tables are scoped, so turn it on for them in a migration of yours, as above, and put `row_level_security()` on laravel-organization's provider. `rota:expire` reads every organization's due proposals past it and expires each in its own.
-- **Queued listeners** of the package's events run in the rota's organization with `InRotaOrganization`, not laravel-organization's `InOrganization`. An event dispatched inside `organization.execute(..)`, as a scheduled command's is, reaches its queued listeners without the organization, as laravel-rust 0.4 runs after-commit work in a task of its own, outside `execute`. `InRotaOrganization` takes the organization from the event, wherever it was dispatched, and fails the job for good once the organization is trashed, deleted or suspended. Without the feature, leave `middleware` out.
+- **Queued listeners** of the package's events run in the rota's organization with laravel-organization's `InOrganization`, as the job is made inside `organization.execute(..)`, wherever the event was dispatched: in a scheduled command's `execute`, or in another organization's `execute` inside an outer transaction. Without the feature, leave `middleware` out.
 
 ```rust,no_run
 # #[cfg(feature = "organization")]
 # mod example {
 use laravel::event::{Event, listener};
 use laravel_rota::Rota;
-use laravel_rota::events::{InRotaOrganization, RotaChanged};
+use laravel_organization::InOrganization;
+use laravel_rota::events::RotaChanged;
 
 pub struct PushHandover;
 
 #[listener(queued)]
 impl PushHandover {
-    fn middleware(event: &RotaChanged) -> InRotaOrganization {
-        InRotaOrganization(event.organization_id)
+    fn middleware(_: &RotaChanged) -> InOrganization {
+        InOrganization
     }
 
     async fn handle(event: Event<RotaChanged>) -> laravel::Result<()> {

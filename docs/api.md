@@ -190,7 +190,7 @@ A model of `rota_history`: one line per thing that happened, with no counts or t
 
 ## Events
 
-In `laravel_rota::events`; each derives `Event` and `Queueable`, carries `organization_id` and `rota_id`, and IDs only, never names or notes. Each is dispatched inside the transaction that made the change and heard once it commits.
+In `laravel_rota::events`; each derives `Event` and `Queueable`, carries `organization_id` and `rota_id`, and IDs only, never names or notes. Each is `#[event(at_dispatch)]`: dispatched inside the transaction that made the change, it runs its listeners as it's dispatched, so a queued listener's job is made in the rota's organization, wherever the event was dispatched, and pushed once the transaction commits. A listener that isn't queued runs under the rota's lock, and its error undoes the change.
 
 | Event | Other fields | Dispatched by |
 | --- | --- | --- |
@@ -201,7 +201,7 @@ In `laravel_rota::events`; each derives `Event` and `Queueable`, carries `organi
 | `ProposalMade` | `proposal_id` | `propose` |
 | `ProposalAnswered` | `proposal_id`, `status` | `accept`, `decline`, `withdraw`, an expiry |
 
-With the `organization` feature, `events::InRotaOrganization(event.organization_id)` is a queued listener's `middleware`: the job runs in the event's organization, wherever the event was dispatched (inside `organization.execute(..)` too, where laravel-organization's `InOrganization` finds none), and fails for good once the organization is trashed, deleted or suspended.
+With the `organization` feature, give a queued listener laravel-organization's `InOrganization` as its `middleware`.
 
 ## Commands
 
@@ -248,7 +248,7 @@ Every table has `organization_id`, `0` without the feature, and every `rota_id` 
 
 | Feature | Adds |
 | --- | --- |
-| `organization` | laravel-organization 0.4: rotas per organization, behind its guard and, with `rls::enable` on `TABLES`, its row-level security; `events::InRotaOrganization`. Nothing is sealed: names, `meta`, notes and keys are stored as given, and exported and purged with the organization |
+| `organization` | laravel-organization 0.5: rotas per organization, behind its guard and, with `rls::enable` on `TABLES`, its row-level security. Nothing is sealed: names, `meta`, notes and keys are stored as given, and exported and purged with the organization |
 
 ## Testing the crate
 
