@@ -62,11 +62,11 @@ Every type, method, event, table and message is in the [reference](docs/api.md).
 
 ```toml
 [dependencies]
-laravel-rota = "0.2"
-# laravel-rota = { version = "0.2", features = ["organization"] }   # laravel-organization 0.5
+laravel-rota = "0.3"
+# laravel-rota = { version = "0.3", features = ["organization"] }   # laravel-organization 0.6
 ```
 
-laravel-rota 0.2 is for laravel-rust 0.5.0 and, with the feature, laravel-organization 0.5. It needs Rust 1.99 or newer. For laravel-rust 0.4, use laravel-rota 0.1.x.
+laravel-rota 0.3 is for laravel-rust 0.7.0 and, with the feature, laravel-organization 0.6. It needs Rust 1.99 or newer. For laravel-rust 0.5, use laravel-rota 0.2.x, and for 0.4, 0.1.x.
 
 ```rust,no_run
 # use laravel::Application;

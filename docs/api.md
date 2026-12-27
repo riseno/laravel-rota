@@ -248,7 +248,7 @@ Every table has `organization_id`, `0` without the feature, and every `rota_id` 
 
 | Feature | Adds |
 | --- | --- |
-| `organization` | laravel-organization 0.5: rotas per organization, behind its guard and, with `rls::enable` on `TABLES`, its row-level security. Nothing is sealed: names, `meta`, notes and keys are stored as given, and exported and purged with the organization |
+| `organization` | laravel-organization 0.6: rotas per organization, behind its guard and, with `rls::enable` on `TABLES`, its row-level security. Nothing is sealed: names, `meta`, notes and keys are stored as given, and exported and purged with the organization |
 
 ## Testing the crate
 
